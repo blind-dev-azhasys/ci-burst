@@ -9,6 +9,13 @@ The version, this file and the release tag are maintained by
 conventional commits on `main`; [CONTRIBUTING.md](CONTRIBUTING.md#releases)
 owns the release boundary. Do not edit a released section by hand.
 
+## [0.26.0](https://github.com/mikomiel/ci-burst/compare/v0.25.0...v0.26.0) (2026-12-28)
+
+
+### Added
+
+* **worker-image:** install acl and masked nginx-light ([#438](https://github.com/mikomiel/ci-burst/issues/438)) ([2aea33f](https://github.com/mikomiel/ci-burst/commit/2aea33fb6ac93038bf175d835a22fc08082f763c))
+
 ## [0.25.0](https://github.com/mikomiel/ci-burst/compare/v0.24.3...v0.25.0) (2026-12-26)
 
 
