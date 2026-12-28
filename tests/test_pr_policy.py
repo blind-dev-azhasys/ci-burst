@@ -21,7 +21,7 @@ def review(state="APPROVED", head=HEAD, number=1, login="ecomwizards-gandalf[bot
 def pull(number=1, head=HEAD):
     return {"number": number, "state": "open", "draft": False,
             "user": {"login": "contributor"},
-            "head": {"sha": head},
+            "head": {"sha": head, "repo": {"full_name": "mikomiel/ci-burst"}},
             "base": {"sha": BASE, "ref": "main", "repo": {"full_name": "mikomiel/ci-burst"}},
             "changed_files": 1, "mergeable": True, "mergeable_state": "clean"}
 
@@ -266,13 +266,40 @@ class MergeTests(unittest.TestCase):
             pr["base"][key] = value
             self.assertFalse(self.decide(pr=pr)[0])
 
+    def test_fork_pull_request_refuses_automerge(self):
+        for head_repo in (None, {}, {"full_name": "someone/ci-burst"}):
+            with self.subTest(head_repo=head_repo):
+                pr = pull()
+                if head_repo is None:
+                    pr["head"].pop("repo", None)
+                else:
+                    pr["head"]["repo"] = head_repo
+                self.assertEqual(self.decide(pr=pr), (False, "pull_request_from_fork"))
+
     def test_no_review_or_missing_check_cannot_merge(self):
         self.assertFalse(self.decide(reviews=[])[0])
         self.assertFalse(self.decide(runs=[])[0])
 
     def test_sensitive_paths_always_need_a_person(self):
         paths = (".github/workflows/ci.yml", ".github/workflows/release-please.yml",
-                 "scripts/pr_policy.py", "tests/test_pr_policy.py",
+                 "scripts/pr_policy.py", "ci_burst/__init__.py", "tests/conftest.py",
+                 "tests/test_build_inputs.py", "tests/test_deploy_units.py",
+                 "tests/test_deployment_state.py", "tests/test_github_pr_automation.py",
+                 "tests/test_iam_policy.py", "tests/test_merge_guard_policy.py",
+                 "tests/test_pr_policy.py", "tests/test_public_content_scan.py",
+                 "tests/test_release_state.py", "tests/test_review_signal.py",
+                 "tests/test_run_tests.py", "tests/workflow-policy.test.mjs",
+                 "tests/test_runner_bootstrap.py", "tests/test_copy_parameter.py",
+                 "tests/test_create_identity.py", "tests/test_cache_environment.py",
+                 "tests/test_container_lifecycle.py", "tests/test_image_refresh.py",
+                 "tests/test_pause_program.py", "tests/test_prerequisites.py",
+                 "tests/test_refresh_retention.py", "tests/test_router_artefact.py",
+                 "tests/test_router_change_type.py", "tests/test_warm_cache.py",
+                 "tests/test_worker_image.py", "tests/test_config.py",
+                 "tests/test_settings.py", "tests/test_unlisted.py",
+                 "docs/AGENTS.md", "docs/AGENTS.override.md", "docs/new-unlisted.md",
+                 "tests/fixtures/AGENTS.md", "tests/fixtures/forgejo/AGENTS.md",
+                 "tests/fixtures/test_evil.py",
                  "AGENTS.md", "component/AGENTS.md", "CONTRIBUTING.md", "SECURITY.md",
                  "package.json", "package-lock.json", "pyproject.toml", "uv.lock",
                  "release-please-config.json", ".release-please-manifest.json",
@@ -292,7 +319,7 @@ class MergeTests(unittest.TestCase):
     def test_unknown_dependency_packaging_and_script_paths_need_a_person(self):
         paths = (".npmrc", "requirements.in", "requirements-prod.txt", "Pipfile", "MANIFEST.in",
                  "Dockerfile.worker", "tools/check.sh", "helper.py", "docs/check.sh", "docs/.npmrc",
-                 "docs/AGENTS.md", "docs/AGENTS.override.md", "docs/design.md", "new-area/script.py",
+                 "docs/nested/design.md", "new-area/script.py",
                  "openspec/changes/queue-burst/AGENTS.override.md",
                  "openspec/changes/queue-burst/specs/queue/AGENTS.override.md",
                  "openspec/changes/queue-burst/unknown.md")
@@ -300,14 +327,27 @@ class MergeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.decide(compare=comparison(path))[1], "sensitive_paths")
 
-    def test_only_explicit_ordinary_documentation_paths_are_autoeligible_initially(self):
-        paths = ("README.md", "CHANGELOG.md", "openspec/changes/queue-burst/proposal.md",
+    def test_only_explicit_ordinary_paths_are_autoeligible(self):
+        paths = ("README.md", "CHANGELOG.md", "docs/admission.md",
+                 "ci_burst/cli.py", "tests/test_cli.py", "tests/support.py",
+                 "tests/fixtures/sample.json",
+                 "openspec/changes/queue-burst/proposal.md",
                  "openspec/changes/queue-burst/design.md", "openspec/changes/queue-burst/tasks.md",
                  "openspec/changes/queue-burst/.openspec.yaml",
                  "openspec/changes/queue-burst/specs/queue/spec.md")
         for path in paths:
             with self.subTest(path=path):
                 self.assertEqual(self.decide(compare=comparison(path)), (True, "eligible"))
+
+    def test_pr_policy_matches_merge_guard_toml_exact_entries(self):
+        import tomllib
+
+        data = tomllib.loads((Path(__file__).resolve().parents[1] / ".github" / "merge-guard.toml").read_text())
+        exact = {
+            path for path in data["paths"]["ordinary"]
+            if path.startswith(("docs/", "ci_burst/", "tests/")) and "*" not in path
+        }
+        self.assertEqual(policy.ORDINARY_EXACT_PATHS, exact)
 
     def test_manual_maintainer_fallback_does_not_replace_gandalf_for_automerge(self):
         human = review(login="maintainer", user_id=9, kind="User")
