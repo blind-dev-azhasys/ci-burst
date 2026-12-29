@@ -337,7 +337,7 @@ class ForgejoObserver:
     def observe(self):
         body = self._transport.get(self.endpoint(), self._headers(self._token()))
         records = _parse_records(body)
-        return _reduce(records, self._worker_label_names())
+        return _reduce(records, self._worker_label_names(), self._config.forgejo.contract)
 
     def runners(self):
         """Read the registration list, a contract separate from the queue.
@@ -601,7 +601,7 @@ def _reduce_runners(records):
     )
 
 
-def _reduce(records, worker_labels):
+def _reduce(records, worker_labels, contract=CONTRACT):
     """Deduplicate attempts and keep only runnable, label-compatible demand.
 
     A ``waiting`` record is demand whatever its ``needs`` says; a ``blocked``
@@ -640,7 +640,7 @@ def _reduce(records, worker_labels):
         attempts.append(Attempt(handle=handle, job_id=job_id, attempt=attempt, status=status, labels=labels, needs=needs))
     attempts.sort(key=lambda item: (item.job_id, item.attempt, item.handle))
     return Observation(
-        contract=CONTRACT,
+        contract=contract,
         attempts=tuple(attempts),
         seen=len(records),
         blocked=blocked,

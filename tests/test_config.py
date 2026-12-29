@@ -366,6 +366,17 @@ class ConfigTests(unittest.TestCase):
             load(path)
         self.assertIn(f"at most {MAX_BOOTSTRAP_VALUE_BYTES} bytes", raised.exception.detail)
 
+    def test_accepts_the_17_0_3_contract_without_weakening_the_17_0_1_default(self):
+        path = write_config(
+            self.root,
+            config={"forgejo": {"contract": "forgejo-17.0.3-runners-jobs", "qualification": "fixtures-only"}},
+        )
+        config = load(path)
+        self.assertEqual(config.forgejo.contract, "forgejo-17.0.3-runners-jobs")
+        with self.assertRaises(ConfigRefusal) as raised:
+            config.require_live_contract()
+        self.assertEqual(raised.exception.reason, "FORGEJO_CONTRACT_UNQUALIFIED")
+
     def test_refuses_unknown_contract(self):
         path = write_config(self.root, config={"forgejo": {"contract": "unknown"}})
         with self.assertRaises(ConfigRefusal):

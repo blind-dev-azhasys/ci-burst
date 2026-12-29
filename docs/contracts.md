@@ -12,6 +12,20 @@ nothing compares it with the version of your server. After an upgrade, run
 `ci-burst plan` while a job waits: this read-only check refuses a response that
 it cannot read.
 
+`forgejo-17.0.3-runners-jobs` is also supported. It is a source reading against
+Forgejo `v17.0.3`, recorded in `tests/fixtures/forgejo-17.0.3/contract.json`. In
+`v17.0.3` the route registration (`routers/api/v1/api.go` `addActionsRoutes` with
+`reqOwner(unit.TypeActions)`), `repo.Action.SearchActionRunJobs`
+(`routers/api/v1/repo/action.go`), `shared.GetActionRunJobs`
+(`routers/api/v1/shared/runners.go`), `ToActionRunJob`
+(`services/convert/action.go`) and `structs.ActionRunJob`
+(`modules/structs/action.go`) are byte-identical to `v17.0.1`, so the response
+shape and parser classification are unchanged. That manifest is a source reading,
+not a live observation: a live check on `17.0.3` was refused with `HTTP 403 user
+should be the owner of the repo` (`reqOwner`) for the non-owner session identity,
+so a deployment must still complete the live qualification steps below (and set
+`qualification = "live-verified"`) before `apply` can run with this contract.
+
 A record is eligible demand only when:
 
 - its `status` is `waiting`, whatever its `needs` array says;

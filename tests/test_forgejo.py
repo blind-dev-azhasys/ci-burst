@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from ci_burst.config import load
-from ci_burst.errors import ObservationRefusal
+from ci_burst.errors import ConfigRefusal, ObservationRefusal
 from ci_burst.forgejo import (
     ForgejoObserver,
     ForgejoRegistrations,
@@ -592,12 +592,16 @@ class ObserverTests(unittest.TestCase):
 class ForgejoContractMatrixTests(unittest.TestCase):
     """Replay the pinned contract reading; no server, token or credential."""
 
+    CONTRACT = "forgejo-17.0.1-runners-jobs"
+    CONTRACT_DIR = FIXTURES
+    UPSTREAM_TAG = "v17.0.1"
+
     def setUp(self):
         self._directory = tempfile.TemporaryDirectory()
         self.addCleanup(self._directory.cleanup)
         self.root = Path(self._directory.name)
-        self.config = load(write_config(self.root))
-        self.manifest = json.loads(CONTRACT_MANIFEST.read_text(encoding="utf-8"))
+        self.config = load(write_config(self.root, config={"forgejo": {"contract": self.CONTRACT}}))
+        self.manifest = json.loads((self.CONTRACT_DIR / "contract.json").read_text(encoding="utf-8"))
 
     def observe(self, body):
         transport = StubTransport(body=body)
@@ -611,9 +615,9 @@ class ForgejoContractMatrixTests(unittest.TestCase):
         self.assertEqual(manifest["manifest_version"], 1)
         self.assertEqual(manifest["kind"], "contract-reading")
         self.assertIn("not a live observation", manifest["statement"])
-        self.assertEqual(manifest["contract"], "forgejo-17.0.1-runners-jobs")
+        self.assertEqual(manifest["contract"], self.CONTRACT)
         self.assertEqual(manifest["upstream"]["project"], "forgejo")
-        self.assertEqual(manifest["upstream"]["tag"], "v17.0.1")
+        self.assertEqual(manifest["upstream"]["tag"], self.UPSTREAM_TAG)
         self.assertEqual(manifest["upstream"]["source_path"], "routers/api/v1/shared/runners.go")
         self.assertEqual(manifest["upstream"]["handler"], "GetActionRunJobs")
         self.assertEqual(
@@ -639,7 +643,7 @@ class ForgejoContractMatrixTests(unittest.TestCase):
         self.assertEqual(len(pinned), len(set(pinned)))
         self.assertEqual(
             set(pinned),
-            {path.name for path in FIXTURES.glob("*.json")} - {CONTRACT_MANIFEST.name},
+            {path.name for path in self.CONTRACT_DIR.glob("*.json")} - {"contract.json"},
         )
 
     def test_every_fixture_classifies_as_the_manifest_expects(self):
@@ -648,10 +652,10 @@ class ForgejoContractMatrixTests(unittest.TestCase):
                 expect = entry["expect"]
                 if expect["outcome"] == "refusal":
                     with self.assertRaises(ObservationRefusal) as raised:
-                        self.observe(fixture(entry["fixture"]))
+                        self.observe((self.CONTRACT_DIR / entry["fixture"]).read_bytes())
                     self.assertEqual(raised.exception.reason, expect["reason"])
                     continue
-                observation, transport = self.observe(fixture(entry["fixture"]))
+                observation, transport = self.observe((self.CONTRACT_DIR / entry["fixture"]).read_bytes())
                 self.assertEqual(observation.contract, self.manifest["contract"])
                 self.assertEqual(observation.demand, expect["demand"])
                 self.assertEqual(
@@ -674,7 +678,7 @@ class ForgejoContractMatrixTests(unittest.TestCase):
             if entry["provenance"] != "upstream-shape":
                 continue
             with self.subTest(fixture=entry["fixture"]):
-                payload = json.loads(fixture(entry["fixture"]))
+                payload = json.loads((self.CONTRACT_DIR / entry["fixture"]).read_bytes())
                 if payload is None:
                     continue
                 self.assertIsInstance(payload, list)
@@ -713,6 +717,28 @@ class ForgejoContractMatrixTests(unittest.TestCase):
                 )
                 self.assertTrue(query.get("labels"))
                 self.assertNotEqual(query["labels"], [""])
+
+
+class Forgejo1703ContractMatrixTests(ForgejoContractMatrixTests):
+    CONTRACT = "forgejo-17.0.3-runners-jobs"
+    CONTRACT_DIR = Path(__file__).parent / "fixtures" / "forgejo-17.0.3"
+    UPSTREAM_TAG = "v17.0.3"
+
+    def setUp(self):
+        super().setUp()
+        self.config = load(
+            write_config(
+                self.root,
+                config={"forgejo": {"contract": self.CONTRACT, "qualification": "fixtures-only"}},
+            )
+        )
+
+    def test_fixtures_only_qualification_still_blocks_apply(self):
+        self.assertIn("fixtures-only", self.manifest["statement"])
+        self.assertIn("reqOwner", self.manifest["statement"])
+        with self.assertRaises(ConfigRefusal) as raised:
+            self.config.require_live_contract()
+        self.assertEqual(raised.exception.reason, "FORGEJO_CONTRACT_UNQUALIFIED")
 
 
 APPLY_TOKEN_ENV = "CI_BURST_TEST_TOKEN"
