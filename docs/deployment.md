@@ -89,7 +89,7 @@ network in the template only for the single-zone form.
 the rule.
 
 A private worker subnet with no NAT device of its own needs the optional in-VPC
-router: one instance that is the subnets' default route target and rewrites
+router: one instance that is the subnets' IPv4 default route target and rewrites
 their source address. [router.md](router.md) owns what it is, how it is built
 and how a candidate is qualified. It is not part of the controller, and it reads
 one SSM parameter.
@@ -234,22 +234,26 @@ The scaler reads the repository's runner-job list. That endpoint admits only
 the repository owner or a site administrator: an account that can read the
 repository but is neither is refused with `403 user should be the owner of the
 repo`. Create an owner-scoped access token with `read:repository` (Forgejo calls
-it `repo` in the UI) and put it in `/etc/ci-burst/forgejo.env`:
+it `repo` in the UI) and put it in a file containing only the token value:
 
 ```sh
-CI_BURST_FORGEJO_TOKEN=<token>
+install -o root -g 10001 -m 0640 forgejo.token /etc/ci-burst/forgejo.token
 ```
 
-For this read token the env-file is the provisioning contract: Podman loads the
-file into the container environment, and ci-burst reads the variable named by
-`forgejo.token_env` (`CI_BURST_FORGEJO_TOKEN` here). How the file is produced is
-the operator's choice — written by hand, rendered by configuration management,
-or fetched from a secret manager. ci-burst integrates with no secret manager
-and does not require one.
+Set `forgejo.token_file = "/etc/ci-burst/forgejo.token"` in the deployment TOML.
+The apply unit mounts this path read-only into the container, and the loader
+reads the value there, so `podman inspect` and the process environment do not
+show it. How the file is produced is the operator's choice — written by hand,
+rendered by configuration management, or fetched from a secret manager.
+ci-burst integrates with no secret manager and does not require one.
 
-The env-file is visible in `podman inspect`; treat inspect access on the scaler
-as token access, keep the file mode `0600`, and rotate the token if that access
-changes hands. See [container.md](container.md) § "Forgejo token".
+`forgejo.token_env` remains supported for compatibility, but an env-file value
+is visible in `podman inspect`; treat inspect access on that host as token
+access and keep that file mode `0600`. A token file must be a regular file of at
+most 4096 bytes with no world-access bits (`0600` or `0640`); links, FIFOs and
+oversized files are refused. An existing `token_env` + `--env-file` deployment
+must move to the mounted token file and `token_file` setting when updating the
+shipped units; see [container.md](container.md) § "Forgejo token".
 
 ## 5. Write the deployment TOML
 
@@ -261,7 +265,7 @@ deployment = "example-ci-burst"
 [forgejo]
 base_url = "https://forgejo.example.com"
 repository = "example-owner/example-repo"
-token_env = "CI_BURST_FORGEJO_TOKEN"
+token_file = "/etc/ci-burst/forgejo.token"
 contract = "forgejo-17.0.1-runners-jobs"
 qualification = "fixtures-only"
 
@@ -473,8 +477,9 @@ It checks, from read-only describe calls:
   `[worker].labels`, in its order, in place of the placeholders and trailing newlines
   aside (`template_bootstrap_drift`);
 - every configured candidate's subnet exists in that zone and Region, and its
-  route table (or the VPC's main route table) has an active default route;
-- when that default route targets a network interface or an instance, the
+  route table (or the VPC's main route table) has an active IPv4 default route
+  (`0.0.0.0/0`); an IPv6 default route (`::/0`) does not satisfy worker egress;
+- when that IPv4 default route targets a network interface or an instance, the
   owning instance is running and its boot configuration names the candidate's
   subnet CIDR (`router_forwarding_missing_cidr` when a configured CIDR is
   absent, `router_user_data_unavailable` when it cannot be read, and
@@ -561,10 +566,12 @@ The registration prune is optional too: it deletes the offline registrations tha
 ended workers leave behind ([Prune runner registrations](observation.md#prune-runner-registrations)
 owns the rule). Its token can delete a runner, so it is never the queue token: use a
 dedicated Forgejo bot account that administers this one repository, with a
-`write:repository` token in its own env-file, and set `[registration_cleanup].token_env`:
+`write:repository` token in its own token file, and set
+`[registration_cleanup].token_file = "/etc/ci-burst/forgejo-registrations.token"`
+(or keep `token_env` for compatibility):
 
 ```sh
-install -o root -g root -m 0600 forgejo-registrations.env /etc/ci-burst/forgejo-registrations.env
+install -o root -g 10001 -m 0640 forgejo-registrations.token /etc/ci-burst/forgejo-registrations.token
 install -o root -g root -m 0644 deploy/ci-burst-prune.service /etc/systemd/system/
 install -o root -g root -m 0644 deploy/ci-burst-prune.timer   /etc/systemd/system/
 systemctl daemon-reload
@@ -598,7 +605,7 @@ podman run --rm --init --network ci-burst --name ci-burst-manual --read-only \
   --volume /var/lib/ci-burst:/var/lib/ci-burst:rw \
   --volume /var/lib/ci-burst-pause:/var/lib/ci-burst-pause:ro \
   --volume /etc/ci-burst/aws-scaling:/etc/ci-burst/aws:ro \
-  --env-file /etc/ci-burst/forgejo.env \
+  --volume /etc/ci-burst/forgejo.token:/etc/ci-burst/forgejo.token:ro \
   localhost/ci-burst:latest plan --config /etc/ci-burst/deployment.toml
 ```
 
@@ -760,8 +767,8 @@ conditions). Reverting the source is a reviewed change, not a history rewrite.
 | `TEMPLATE_IMAGE_NOT_LITERAL`, `TEMPLATE_INSTANCE_TYPE_MISSING`, `TEMPLATE_SHUTDOWN_NOT_TERMINATE` | the template version does not satisfy the worker contract |
 | `ZONE_CANDIDATES_INVALID` | a zone candidate is malformed, repeated or empty |
 | `INSTANCE_TYPES_INVALID` | the instance-type list is malformed, repeated, empty or longer than four |
-| `FORGEJO_TOKEN_MISSING` | the env-file is not mounted or lacks the variable |
-| `FORGEJO_TOKEN_INVALID` | the token holds a space, a line break or another character that is not printable ASCII |
+| `FORGEJO_TOKEN_MISSING` | the configured token variable or mounted token file is missing or empty |
+| `FORGEJO_TOKEN_INVALID` | the token holds a space, a line break or another character that is not printable ASCII, or the token file is not a safe regular file |
 | `FORGEJO_CONTRACT_UNQUALIFIED` | `qualification` is still `fixtures-only`; `apply` is refused |
 | `WORKER_LIFETIME_MISMATCH` | `aws.max_lifetime_seconds` is not `3600`, the lifetime the worker bootstrap arms; the controller refuses `apply` before it takes the writer lock or opens the ledger |
 | `FORGEJO_UNEXPECTED_SHAPE` | the endpoint returned something other than an array or `null` |
