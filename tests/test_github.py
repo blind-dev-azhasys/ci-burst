@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from support import Clock, FakeAws, instance, quote, write_config
@@ -12,7 +13,7 @@ from ci_burst.controller import Controller
 from ci_burst.errors import ConfigRefusal, ObservationRefusal, ProviderRefusal
 from ci_burst.export import _config_snapshot
 from ci_burst.github import API, MAX_RUNS, ConfiguredGitHubObserver, GitHubObserver, main
-from ci_burst.github_jitconfig import GitHubRunners, RunnerProvisioner
+from ci_burst.github_jitconfig import PARAMETER_PREFIX, GitHubRunners, RunnerProvisioner, SsmJitConfigStore
 from ci_burst.ledger import Ledger
 from ci_burst.registration_prune import prune
 
@@ -285,7 +286,83 @@ def runner(runner_id, name, status="offline", busy=False):
     return {"id": runner_id, "name": name, "status": status, "busy": busy}
 
 
+class ParameterStore:
+    def __init__(self, ages=(), error=None):
+        self.ages = dict(ages)
+        self.error = error
+        self.deleted = []
+
+    def stale(self, before):
+        if self.error:
+            raise self.error
+        return sorted((name for name, written in self.ages.items() if written < before), key=self.ages.get)
+
+    def delete(self, instance_id):
+        self.deleted.append(instance_id)
+        del self.ages[instance_id]
+
+
+class SsmListing:
+    """Two pages, one foreign name, and a delete that finds nothing."""
+
+    def __init__(self):
+        self.requests = []
+
+    def get_parameters_by_path(self, **request):
+        self.requests.append(request)
+        written = datetime.fromtimestamp(100 if "NextToken" in request else 200, timezone.utc)
+        if "NextToken" in request:
+            return {"Parameters": [{"Name": PARAMETER_PREFIX + "i-0123456789abcdef1", "LastModifiedDate": written}]}
+        return {
+            "Parameters": [
+                {"Name": PARAMETER_PREFIX + "i-0123456789abcdef0", "LastModifiedDate": written},
+                {"Name": PARAMETER_PREFIX + "someone-elses", "LastModifiedDate": written},
+            ],
+            "NextToken": "more",
+        }
+
+    def delete_parameter(self, **request):
+        raise type("ParameterNotFound", (Exception,), {})()
+
+
+class SsmCleanupTests(unittest.TestCase):
+    def test_every_page_is_read_oldest_first_without_decryption(self):
+        client = SsmListing()
+        store = SsmJitConfigStore(None, None, client)
+        self.assertEqual(store.stale(1000), ["i-0123456789abcdef1", "i-0123456789abcdef0"])
+        self.assertEqual(store.stale(200), ["i-0123456789abcdef1"])
+        self.assertTrue(all(request["WithDecryption"] is False for request in client.requests))
+        store.delete("i-0123456789abcdef0")
+
+
 class GitHubPruneTests(unittest.TestCase):
+    def prune_config(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = github_config(directory.name, live=True)
+        with path.open("a") as handle:
+            handle.write('\n[registration_cleanup]\ntoken_env = "GHP"\n')
+        return load(path)
+
+    def test_configs_older_than_a_worker_are_deleted_only_on_apply(self):
+        config = self.prune_config()
+        client = GitHubRunners("example/repo", "synthetic_token", RunnerApi([]))
+        clock = Clock()
+        old, new = "i-0123456789abcdef0", "i-0123456789abcdef1"
+        store = ParameterStore({old: clock() - 3600 - 601, new: clock()})
+        report = prune(config, clock=clock, client=client, store=store)
+        self.assertEqual((report["parameters"]["would_delete"], store.deleted), ([old], []))
+        report = prune(config, apply=True, clock=clock, client=client, store=store)
+        self.assertEqual((report["parameters"]["deleted"], store.deleted), ([old], [old]))
+        self.assertEqual(report["decision"], "pruned")
+
+    def test_a_refused_parameter_listing_is_reported_as_a_failed_prune(self):
+        client = GitHubRunners("example/repo", "synthetic_token", RunnerApi([]))
+        store = ParameterStore(error=ProviderRefusal("GITHUB_JITCONFIG_CLEANUP_FAILED", "AccessDenied"))
+        report = prune(self.prune_config(), apply=True, clock=Clock(), client=client, store=store)
+        self.assertEqual(report["decision"], "prune_failed")
+        self.assertEqual(report["failed"]["parameters"]["reason"], "GITHUB_JITCONFIG_CLEANUP_FAILED")
+
     def test_only_stale_runners_of_this_fleet_are_deleted(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -302,9 +379,10 @@ class GitHubPruneTests(unittest.TestCase):
         ])
         client = GitHubRunners("example/repo", "synthetic_token", api)
         clock = Clock()
-        self.assertEqual(prune(config, apply=True, clock=clock, client=client)["deleted"], [])
+        store = ParameterStore()
+        self.assertEqual(prune(config, apply=True, clock=clock, client=client, store=store)["deleted"], [])
         clock.advance(3600 + 600)
-        self.assertEqual(prune(config, apply=True, clock=clock, client=client)["deleted"], [1])
+        self.assertEqual(prune(config, apply=True, clock=clock, client=client, store=store)["deleted"], [1])
         self.assertEqual(sorted(api.records), [2, 3, 4, 5])
 
 

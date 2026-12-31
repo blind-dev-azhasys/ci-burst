@@ -30,6 +30,8 @@ DEFAULT_RUNNER_GROUP = 1
 INSTANCE_TAG = "ci-burst:instance-arn"
 #: A listing longer than this refuses.
 MAX_RUNNER_PAGES = 10
+#: A parameter listing longer than this refuses (10 parameters a page).
+MAX_PARAMETER_PAGES = 100
 #: The same shapes as bootstrap-github.sh accepts.
 _INSTANCE_ID = re.compile(r"i-[0-9a-f]{8,32}")
 _CONFIG = re.compile(r"[A-Za-z0-9+/]+={0,2}")
@@ -191,6 +193,39 @@ class SsmJitConfigStore:
         if not isinstance(response, dict) or type(response.get("Version")) is not int:
             raise ProviderRefusal("GITHUB_JITCONFIG_STORE_FAILED", "unexpected answer", uncertain=True)
 
+    def stale(self, before):
+        """Return the instance ids whose config was written before the epoch time ``before``, oldest first.
+
+        Only names that :meth:`put` writes are returned. No value is decrypted.
+        """
+        self.connect()
+        request = {"Path": PARAMETER_PREFIX.rstrip("/"), "WithDecryption": False}
+        found = []
+        for _ in range(MAX_PARAMETER_PAGES):
+            try:
+                response = self._client.get_parameters_by_path(**request)
+                for parameter in response["Parameters"]:
+                    instance_id = parameter["Name"].removeprefix(PARAMETER_PREFIX)
+                    written = parameter["LastModifiedDate"].timestamp()
+                    if _INSTANCE_ID.fullmatch(instance_id) and written < before:
+                        found.append((written, instance_id))
+                token = response.get("NextToken")
+            except Exception as error:  # noqa: BLE001 - reduced to a code; the message could quote a value
+                raise _cleanup_failed(error) from None
+            if not token:
+                return [instance_id for _, instance_id in sorted(found)]
+            request["NextToken"] = token
+        raise ProviderRefusal("GITHUB_JITCONFIG_CLEANUP_FAILED", "incomplete listing")
+
+    def delete(self, instance_id):
+        """Delete the config of one instance. One that is already gone counts as deleted."""
+        self.connect()
+        try:
+            self._client.delete_parameter(Name=PARAMETER_PREFIX + instance_id)
+        except Exception as error:  # noqa: BLE001
+            if type(error).__name__ != "ParameterNotFound":
+                raise _cleanup_failed(error) from None
+
 
 class RunnerProvisioner:
     """The controller's side of ``[github]``. ``transport``, ``client`` and ``environ`` are test seams."""
@@ -253,6 +288,11 @@ def provision_runner(instance_id, labels, runners, store):
     except Exception as error:  # noqa: BLE001 - the registration must not outlive a failed store
         runners.remove_after(runner_id, ProviderRefusal("GITHUB_JITCONFIG_STORE_FAILED", type(error).__name__, True))
     return runner_id
+
+
+def _cleanup_failed(error):
+    refusal = _translate(error)
+    return ProviderRefusal("GITHUB_JITCONFIG_CLEANUP_FAILED", f"{refusal.reason} {refusal.detail}", refusal.uncertain)
 
 
 def _registration(record):

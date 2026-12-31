@@ -28,7 +28,7 @@ Copy these examples from `deploy/iam/` and replace the account, Region and ids:
 | `scaling-policy.json` | the controller, as for Forgejo |
 | `github-controller-policy.json` | the controller, in addition |
 | `github-worker-policy.json` | the worker role that the launch template names |
-| `github-parameter-cleanup-policy.json` | only whoever deletes old parameters |
+| `github-parameter-cleanup-policy.json` | the identity that runs `prune-registrations` |
 
 A worker reads a parameter only when its `ci-burst:instance-arn` tag is its own ARN. The worker role
 must have no other `ssm:GetParameter` grant; `AmazonSSMManagedInstanceCore` gives one for every
@@ -56,15 +56,11 @@ worker; the budget, the claim grace and the futile launch hold bound that.
 offline and not busy one hour plus the margin after it first saw them. Its token needs Administration
 read and write and must differ from the queue token.
 
-Not automated: SSM parameters are never deleted. A used config is of no further use, but the
-parameters accumulate, and an advanced one costs money. List and delete old ones by hand:
-
-```sh
-aws ssm get-parameters-by-path --path /ci-burst/runner/jitconfig --query 'Parameters[].Name'
-aws ssm delete-parameter --name /ci-burst/runner/jitconfig/<instance-id>
-```
-
-The list needs `ssm:GetParametersByPath`, so use your own administrator login.
+The same run also deletes runner configs under `/ci-burst/runner/jitconfig/` that were written longer ago
+than one worker lifetime plus the margin, up to the same cap, whatever became of their runner. It reports
+them under `parameters`, and a dry run only lists them. It needs `ssm:GetParametersByPath` and
+`ssm:DeleteParameter` (`github-parameter-cleanup-policy.json`); without them the run reports
+`prune_failed` and still prunes the runners.
 
 ## Live test before `live-verified`
 
@@ -74,6 +70,6 @@ On a disposable repository, set `qualification = "live-verified"` for the test o
 2. the config fits in a parameter, and the worker reads its own and is refused another one;
 3. one queued job runs once, the worker terminates, and no runner stays registered;
 4. a worker without a config ends by itself;
-5. the prune dry run names only stale runners.
+5. the prune dry run names only stale runners and configs.
 
 If any check fails, set the value back to `fixtures-only`.
