@@ -1,0 +1,88 @@
+import contextlib
+import io
+import json
+import unittest
+
+from ci_burst.errors import ObservationRefusal
+from ci_burst.github import API, MAX_RUNS, GitHubObserver, main
+
+LABELS = ["self-hosted", "Linux", "burst"]
+
+
+def job(job_id, status="queued", labels=("self-hosted", "burst")):
+    return {"id": job_id, "run_attempt": 1, "status": status, "labels": list(labels)}
+
+
+class FakeTransport:
+    def __init__(self, queued=(), in_progress=(), jobs=None, total=None):
+        self.runs = {"queued": list(queued), "in_progress": list(in_progress)}
+        self.jobs = jobs or {}
+        self.total = total
+        self.urls = []
+
+    def get(self, url, headers):
+        self.urls.append(url)
+        assert url.startswith(f"{API}/repos/example/repo/actions/runs")
+        if "/jobs?" in url:
+            key, records = "jobs", self.jobs[int(url.split("/runs/")[1].split("/")[0])]
+        else:
+            key = "workflow_runs"
+            records = [{"id": run} for run in self.runs[url.split("status=")[1].split("&")[0]]]
+        total = len(records) if self.total is None else self.total
+        return json.dumps({"total_count": total, key: records}).encode()
+
+
+def observe(transport):
+    return GitHubObserver("example/repo", LABELS, "synthetic_token", transport).observe()
+
+
+class GitHubObserverTests(unittest.TestCase):
+    def refusal(self, transport):
+        with self.assertRaises(ObservationRefusal) as caught:
+            observe(transport)
+        return caught.exception.reason
+
+    def test_queued_jobs_with_supported_labels_are_demand(self):
+        transport = FakeTransport(queued=[1], in_progress=[2], jobs={
+            1: [job(10), job(11, labels=["ubuntu-latest"]), job(12, "waiting")],
+            2: [job(20), job(21, "in_progress"), job(22, "completed"), job(23, labels=[])],
+        })
+        result = observe(transport)
+        self.assertEqual([attempt.job_id for attempt in result.attempts], [10, 20])
+        self.assertEqual((result.seen, result.blocked, result.assigned, result.incompatible, result.running),
+                         (7, 1, 2, 2, 1))
+
+    def test_a_run_in_both_lists_is_read_once(self):
+        transport = FakeTransport(queued=[1], in_progress=[1], jobs={1: [job(10)]})
+        self.assertEqual(observe(transport).demand, 1)
+        self.assertEqual(len(transport.urls), 3)
+
+    def test_no_unfinished_run_is_an_empty_queue(self):
+        self.assertEqual(observe(FakeTransport()).status, "empty")
+
+    def test_it_refuses_what_it_cannot_read_completely(self):
+        self.assertEqual(self.refusal(FakeTransport(queued=[1], total=101)), "GITHUB_RESPONSE_INCOMPLETE")
+        self.assertEqual(self.refusal(FakeTransport(queued=range(MAX_RUNS + 1))), "GITHUB_TOO_MANY_RUNS")
+        self.assertEqual(self.refusal(FakeTransport(queued=[1], jobs={1: [job(1, "new")]})),
+                         "GITHUB_UNKNOWN_STATUS")
+        self.assertEqual(self.refusal(FakeTransport(queued=[1], jobs={1: [{"id": 1}]})),
+                         "GITHUB_UNEXPECTED_SHAPE")
+
+    def test_a_transport_refusal_has_a_github_reason(self):
+        class Down:
+            def get(self, url, headers):
+                raise ObservationRefusal("FORGEJO_UNAVAILABLE", "URLError")
+
+        self.assertEqual(self.refusal(Down()), "GITHUB_UNAVAILABLE")
+
+    def test_the_command_never_prints_the_token(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["--repository", "example/repo", "--label", "burst"],
+                        environ={"GITHUB_TOKEN": "bad token"}, transport=FakeTransport())
+        self.assertEqual(code, 2)
+        self.assertNotIn("bad token", out.getvalue() + err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
