@@ -10,8 +10,9 @@ Forgejo queue --> ci-burst overflow apply --> workflow_dispatch on the mirror
       +---- one job by its handle <---- ephemeral forgejo-runner on a GitHub-hosted VM
 ```
 
-Status: experimental. The worker passes its self-test on a GitHub-hosted x64 runner against Forgejo 17.0.3.
-The arm64 path, larger runners and a relay to a private forge have not run there. Forgejo 15 or later is needed.
+Status: experimental. The worker passes its self-test on GitHub-hosted x64, arm64 and 4-core larger runners
+against Forgejo 17.0.3. No job of a real project has run through it, and no relay to a private forge has been used
+from GitHub. It needs a Forgejo with job handles (15 or later).
 
 ## Before you adopt it
 
