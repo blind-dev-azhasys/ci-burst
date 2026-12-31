@@ -50,8 +50,8 @@ the Spot notice and the console markers.
   Job code can read both. The config is good for one runner.
 - The `one-job` marker reports the runner process. It never reports the job result.
 
-Not built: a worker image with `actions/runner` in `/var/lib/actions-runner`, owned by the `runner`
-account (manual, `docs/github.md`).
+`provision.sh` installs `actions/runner` in `/var/lib/actions-runner`, owned by the `runner` account.
+No image has been built from it.
 
 ## Stale runners
 

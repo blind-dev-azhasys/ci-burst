@@ -36,10 +36,11 @@ parameter. The default `aws/ssm` key needs no KMS grant.
 
 ## Worker image and launch template
 
-This step is manual. Build an image with `actions/runner` (pin a version and verify its checksum) in
-`/var/lib/actions-runner`, owned by an unprivileged `runner` account, with `awscli`, `curl`, `jq` and
-`iptables`. Publish a launch template version with that image, the worker role and
-`deploy/runner/bootstrap-github.sh` as user data.
+`deploy/runner/image/provision.sh` installs a pinned, checksum-verified `actions/runner` in
+`/var/lib/actions-runner`, owned by the unprivileged `runner` account, so `build base`
+([image README](../deploy/runner/image/README.md)) makes an image that serves both forges. That build
+has not run since the runner was added. Publishing a launch template version with the image, the worker
+role and `deploy/runner/bootstrap-github.sh` as user data is a manual step.
 
 ## What `apply` does
 

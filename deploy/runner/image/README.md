@@ -43,6 +43,7 @@ the exit trap shuts the builder down before `IMAGE_READY`.
 | actionlint | 1.7.12 |
 | zizmor | 1.33.1 |
 | forgejo-runner | 13.2.1 |
+| actions/runner (GitHub workers) | 2.339.1 |
 
 Set `RUFF_VERSION` to the ruff release this image should carry and record it
 with the image, so a rebuild does not depend on a value held somewhere else.
@@ -159,7 +160,7 @@ value.
 
 Before `IMAGE_READY`, the recipe writes `/etc/ci-burst/build-inputs.txt` inside
 the image. It records the Debian version and architecture, the executed
-recipe's sha256, the ruff/uv/node/forgejo-runner/promtool/actionlint/zizmor
+recipe's sha256, the ruff/uv/node/forgejo-runner/actions-runner/promtool/actionlint/zizmor
 versions and the sha256 of the installed binaries (plus the declared download
 checksum where the
 recipe verifies one), the probe counts, and the full `dpkg-query -W` package
