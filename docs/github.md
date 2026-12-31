@@ -19,6 +19,30 @@ qualification = "fixtures-only"             # "live-verified" only after the liv
 differ. The shipped systemd units mount `forgejo.token`; mount your token files in its place.
 `apply` refuses while `qualification` is `fixtures-only`; `plan` does not need it.
 
+## Jobs of different sizes
+
+A deployment counts only the jobs whose labels its workers all have, so run one deployment for each
+machine size. Give each its own `deployment` name, label, `state.database` and `aws.instance_types`,
+and have the job name the label in `runs-on`:
+
+| `deployment` | `worker.labels` | `aws.instance_types` | `runs-on` |
+|---|---|---|---|
+| `ci-small` | `["burst-small"]` | `["m7g.large"]` | `burst-small` |
+| `ci-medium` | `["burst-medium"]` | `["m7g.2xlarge"]` | `burst-medium` |
+| `ci-large` | `["burst-large"]` | `["m7g.8xlarge"]` | `burst-large` |
+
+The types are arm64, as the image is. Each deployment has its own `budget` and
+`controller.max_instances` (more than 1 runs that many workers at once), so the spend bound is their sum,
+and all of them share the account's Spot vCPU quota. A job with no matching label starts no worker.
+
+## Jobs longer than one hour
+
+A `[github]` deployment may set `aws.max_lifetime_seconds` from 3600 up to 21600. Set
+`LIFETIME_SECONDS` in `bootstrap-github.sh` to the same value before you publish the launch template; a
+job ends 120 seconds before it. `apply` cannot read that value back: a smaller one ends jobs early, and a
+larger one is cut off by the reaper at the configured age. Each launch reserves the whole lifetime at the
+price ceiling, so raise `budget.allowance` with it. A Spot interruption loses more work on a long job.
+
 ## AWS
 
 Copy these examples from `deploy/iam/` and replace the account, Region and ids:
@@ -28,7 +52,7 @@ Copy these examples from `deploy/iam/` and replace the account, Region and ids:
 | `scaling-policy.json` | the controller, as for Forgejo |
 | `github-controller-policy.json` | the controller, in addition |
 | `github-worker-policy.json` | the worker role that the launch template names |
-| `github-parameter-cleanup-policy.json` | only whoever deletes old parameters |
+| `github-parameter-cleanup-policy.json` | the identity that runs `prune-registrations` |
 
 A worker reads a parameter only when its `ci-burst:instance-arn` tag is its own ARN. The worker role
 must have no other `ssm:GetParameter` grant; `AmazonSSMManagedInstanceCore` gives one for every
@@ -36,10 +60,11 @@ parameter. The default `aws/ssm` key needs no KMS grant.
 
 ## Worker image and launch template
 
-This step is manual. Build an image with `actions/runner` (pin a version and verify its checksum) in
-`/var/lib/actions-runner`, owned by an unprivileged `runner` account, with `awscli`, `curl`, `jq` and
-`iptables`. Publish a launch template version with that image, the worker role and
-`deploy/runner/bootstrap-github.sh` as user data.
+`deploy/runner/image/provision.sh` installs a pinned, checksum-verified `actions/runner` in
+`/var/lib/actions-runner`, owned by the unprivileged `runner` account, so `build base`
+([image README](../deploy/runner/image/README.md)) makes an image that serves both forges. That build
+has not run since the runner was added. Publishing a launch template version with the image, the worker
+role and `deploy/runner/bootstrap-github.sh` as user data is a manual step.
 
 ## What `apply` does
 
@@ -56,15 +81,11 @@ worker; the budget, the claim grace and the futile launch hold bound that.
 offline and not busy one hour plus the margin after it first saw them. Its token needs Administration
 read and write and must differ from the queue token.
 
-Not automated: SSM parameters are never deleted. A used config is of no further use, but the
-parameters accumulate, and an advanced one costs money. List and delete old ones by hand:
-
-```sh
-aws ssm get-parameters-by-path --path /ci-burst/runner/jitconfig --query 'Parameters[].Name'
-aws ssm delete-parameter --name /ci-burst/runner/jitconfig/<instance-id>
-```
-
-The list needs `ssm:GetParametersByPath`, so use your own administrator login.
+The same run also deletes runner configs under `/ci-burst/runner/jitconfig/` that were written longer ago
+than one worker lifetime plus the margin, up to the same cap, whatever became of their runner. It reports
+them under `parameters`, and a dry run only lists them. It needs `ssm:GetParametersByPath` and
+`ssm:DeleteParameter` (`github-parameter-cleanup-policy.json`); without them the run reports
+`prune_failed` and still prunes the runners.
 
 ## Live test before `live-verified`
 
@@ -74,6 +95,6 @@ On a disposable repository, set `qualification = "live-verified"` for the test o
 2. the config fits in a parameter, and the worker reads its own and is refused another one;
 3. one queued job runs once, the worker terminates, and no runner stays registered;
 4. a worker without a config ends by itself;
-5. the prune dry run names only stale runners.
+5. the prune dry run names only stale runners and configs.
 
 If any check fails, set the value back to `fixtures-only`.

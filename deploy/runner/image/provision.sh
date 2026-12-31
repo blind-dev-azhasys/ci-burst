@@ -72,7 +72,7 @@ apt-get install -y --no-install-recommends \
   libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
   libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 \
   libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 \
-  libxkbcommon0 libxrandr2
+  libxkbcommon0 libxrandr2 libicu76 libssl3t64
 
 # Binary only for loopback nginx tests; never run a daemon in worker images.
 systemctl disable --now nginx.service || true
@@ -141,6 +141,8 @@ NODE_VERSION=24.22.1
 NODE_SHA=dbabf7a1cbf947e6059ffad2c27b80041db97dea1e553b62afdee7f13fca336e
 RUNNER_VERSION=13.2.1
 RUNNER_SHA=eeddb7902f79abe488972f4189fbe3ea02762ee827d1b406b469420bf0d62dd9
+ACTIONS_RUNNER_VERSION=2.339.1
+ACTIONS_RUNNER_SHA=e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0
 PROMTOOL_VERSION=3.16.0
 PROMTOOL_SHA=fd8571b8162f4020232d886f17340bcf92e1722985ae3b4c1d096157826c0fbe
 ACTIONLINT_VERSION=1.7.12
@@ -219,6 +221,16 @@ install -m 0755 /tmp/forgejo-runner /usr/local/bin/forgejo-runner
 rm -f /tmp/forgejo-runner
 echo "STEP runner"
 
+# GitHub's runner, for bootstrap-github.sh. The account owns it: the runner writes its registration beside itself.
+curl -fsSL --max-time 180 -o /tmp/actions-runner.tar.gz \
+  "https://github.com/actions/runner/releases/download/v${ACTIONS_RUNNER_VERSION}/actions-runner-linux-${ARCH}-${ACTIONS_RUNNER_VERSION}.tar.gz"
+echo "${ACTIONS_RUNNER_SHA}  /tmp/actions-runner.tar.gz" | sha256sum -c -
+install -d -o runner -g runner -m 0750 /var/lib/actions-runner
+tar -xzf /tmp/actions-runner.tar.gz -C /var/lib/actions-runner
+chown -R runner:runner /var/lib/actions-runner
+rm -f /tmp/actions-runner.tar.gz
+echo "STEP actions-runner"
+
 # The build runs with umask 077 to protect the eventual registration token.
 # The tool environments must still be traversable by the job account, so make
 # the installed trees world-readable and set the execute bit on directories and
@@ -273,6 +285,14 @@ else
   miss=$((miss + 1))
 fi
 rm -f /tmp/link-probe.c /tmp/link-probe
+
+if runuser -u runner -- /var/lib/actions-runner/bin/Runner.Listener --version >/dev/null 2>&1; then
+  echo "HAVE actions-runner-as-runner"
+  have=$((have + 1))
+else
+  echo "MISS actions-runner-as-runner"
+  miss=$((miss + 1))
+fi
 
 # The checks above run as root. These repeat the ones whose failure mode is a
 # root-owned path the job account cannot traverse.
@@ -378,6 +398,7 @@ ruff_sha256=$(sha256_of /usr/local/bin/ruff)
 uv_sha256=$(sha256_of /usr/local/lib/uv-toolchain/uv)
 node_sha256=$(sha256_of /usr/local/lib/node-toolchain/bin/node)
 runner_sha256=$(sha256_of /usr/local/bin/forgejo-runner)
+actions_runner_sha256=$(sha256_of /var/lib/actions-runner/bin/Runner.Listener)
 promtool_sha256=$(sha256_of /usr/local/bin/promtool)
 actionlint_sha256=$(sha256_of /usr/local/bin/actionlint)
 zizmor_sha256=$(sha256_of /usr/local/bin/zizmor)
@@ -403,6 +424,9 @@ inputs_tmp=$(mktemp /etc/ci-burst/.build-inputs.XXXXXX)
   printf 'tool.runner.version=%s\n' "$RUNNER_VERSION"
   printf 'tool.runner.download_sha256=%s\n' "$RUNNER_SHA"
   printf 'tool.runner.binary_sha256=%s\n' "$runner_sha256"
+  printf 'tool.actions_runner.version=%s\n' "$ACTIONS_RUNNER_VERSION"
+  printf 'tool.actions_runner.download_sha256=%s\n' "$ACTIONS_RUNNER_SHA"
+  printf 'tool.actions_runner.binary_sha256=%s\n' "$actions_runner_sha256"
   printf 'tool.promtool.version=%s\n' "$PROMTOOL_VERSION"
   printf 'tool.promtool.download_sha256=%s\n' "$PROMTOOL_SHA"
   printf 'tool.promtool.binary_sha256=%s\n' "$promtool_sha256"

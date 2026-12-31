@@ -75,6 +75,8 @@ _MAX_INSTANCE_TYPES = 4
 #: The worker's own lifetime. ``deploy/runner/bootstrap.sh`` arms its shutdown with this literal and ends
 #: its job earlier; a test compares the two. ``apply`` admits only under it (``Config.require_worker_lifetime``, #138).
 WORKER_LIFETIME_SECONDS = 3600
+#: A ``[github]`` deployment may run longer: its operator sets the same value in ``bootstrap-github.sh``.
+MAX_GITHUB_LIFETIME_SECONDS = 21600
 
 #: EC2 takes 16384 bytes of user data and ``deploy/runner/bootstrap.sh`` uses most of them. This bounds what is
 #: filled into it, the URL and the comma-joined labels, and leaves the script room to grow; a test compares them.
@@ -240,6 +242,13 @@ class Config:
         """The micros for one hour of all workers at the highest price."""
         return (self.aws.max_spot_price + self.budget.incidental_per_hour) * self.controller.max_instances
 
+    @property
+    def worker_lifetime_seconds(self):
+        """The longest that one worker of this deployment can live."""
+        if self.github is None:
+            return WORKER_LIFETIME_SECONDS
+        return max(WORKER_LIFETIME_SECONDS, self.aws.max_lifetime_seconds)
+
     def require_worker_lifetime(self):
         """Refuse admission unless ``aws.max_lifetime_seconds`` is the lifetime the worker bootstrap arms.
 
@@ -247,7 +256,14 @@ class Config:
         job bound from the bootstrap's literal: one clock, not two (#138). Only admission refuses, so ``reap``,
         ``status``, ``export`` and ``plan`` keep working on a file that still holds another value.
         """
-        if self.aws.max_lifetime_seconds != WORKER_LIFETIME_SECONDS:
+        if self.github is not None:
+            if not WORKER_LIFETIME_SECONDS <= self.aws.max_lifetime_seconds <= MAX_GITHUB_LIFETIME_SECONDS:
+                raise ConfigRefusal(
+                    "WORKER_LIFETIME_MISMATCH",
+                    f"aws.max_lifetime_seconds must be {WORKER_LIFETIME_SECONDS}..{MAX_GITHUB_LIFETIME_SECONDS} "
+                    "with [github]; apply admits nothing until it is",
+                )
+        elif self.aws.max_lifetime_seconds != WORKER_LIFETIME_SECONDS:
             raise ConfigRefusal(
                 "WORKER_LIFETIME_MISMATCH",
                 f"aws.max_lifetime_seconds must be {WORKER_LIFETIME_SECONDS}, the lifetime that the worker bootstrap "

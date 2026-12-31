@@ -15,7 +15,8 @@ read again before every delete; losing the state file only restarts the clocks.
 Without ``apply`` nothing is deleted.
 
 ``[github]``: the same clocks apply to runners named ``ci-burst-<instance-id>`` that are offline and not busy.
-GitHub has no uuid; the name, which holds the instance id, stands in for it.
+GitHub has no uuid; the name, which holds the instance id, stands in for it. The same run deletes the SSM
+runner configs written longer ago than that threshold.
 """
 
 import json
@@ -24,11 +25,11 @@ import re
 import time
 from pathlib import Path
 
-from .config import REGISTRATION_STATE_FILE as STATE_FILE, WORKER_LIFETIME_SECONDS
-from .errors import ConfigRefusal, ObservationRefusal
+from .config import REGISTRATION_STATE_FILE as STATE_FILE
+from .errors import ConfigRefusal, ObservationRefusal, Refusal
 from .export import _read_event_file, _refuse_constant, _refuse_repeated_member, _write_atomic
 from .forgejo import _FORBIDDEN_DETAILS, _configured_token, ForgejoObserver, ForgejoRegistrations, UrllibTransport
-from .github_jitconfig import GitHubRunners
+from .github_jitconfig import GitHubRunners, SsmJitConfigStore
 
 #: ``deploy/runner/bootstrap.sh`` registers ``burst-<hostname>``; no other name is this fleet's.
 NAME_PREFIX = "burst-"
@@ -39,8 +40,8 @@ _RUN_ENDING = ("FORGEJO_TOKEN_MISSING", "FORGEJO_TOKEN_INVALID", "FORGEJO_UNAVAI
 _GITHUB_NAME = re.compile(r"ci-burst-i-[0-9a-f]{8,32}")
 
 
-def prune(config, *, apply=False, clock=time.time, observer=None, client=None):
-    """Run once and return the report. ``observer`` and ``client`` are the test seams."""
+def prune(config, *, apply=False, clock=time.time, observer=None, client=None, store=None):
+    """Run once and return the report. ``observer``, ``client`` and ``store`` are the test seams."""
     settings = config.registration_cleanup
     if settings is None:
         return {"decision": "disabled"}
@@ -69,7 +70,7 @@ def prune(config, *, apply=False, clock=time.time, observer=None, client=None):
     stored, state_reset = _read_state(path)
     ours = [registration for registration in listed if _ours(registration, config)]
     tracked = {registration.id: _first_seen(registration, stored, now) for registration in ours}
-    threshold = WORKER_LIFETIME_SECONDS + settings.margin_seconds
+    threshold = config.worker_lifetime_seconds + settings.margin_seconds
     due = sorted(
         (r for r in ours if r.status == "offline" and now - tracked[r.id][1] >= threshold),
         key=lambda r: (tracked[r.id][1], r.id),
@@ -96,9 +97,30 @@ def prune(config, *, apply=False, clock=time.time, observer=None, client=None):
         )
         _delete(chosen, client, tracked, report, config)
     _write_state(path, tracked)
+    if config.github is not None:
+        _delete_parameters(store or SsmJitConfigStore(config, None), now - threshold, settings.cap, apply, report)
     report["tracked"] = len(tracked)
     report["decision"] = "prune_failed" if report["failed"] else ("pruned" if apply else "planned")
     return report
+
+
+def _delete_parameters(store, before, cap, apply, report):
+    """Delete up to ``cap`` runner configs older than the threshold: their workers have ended.
+
+    The age is enough, whatever became of the registration: a worker reads its config at boot and lives
+    at most one lifetime. A failure is reported and leaves the registration prune as it is.
+    """
+    parameters = report["parameters"] = {"would_delete": [], "deleted": []}
+    try:
+        chosen = store.stale(before)[:cap]
+        if not apply:
+            parameters["would_delete"] = chosen
+            return
+        for instance_id in chosen:
+            store.delete(instance_id)
+            parameters["deleted"].append(instance_id)
+    except Refusal as refusal:
+        report["failed"]["parameters"] = refusal.as_dict()
 
 
 def _github_client(config, settings):

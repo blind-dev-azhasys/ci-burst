@@ -33,9 +33,11 @@ on_exit() {
   shutdown -h now
 }
 trap on_exit EXIT
-systemd-run --on-active=3600 --unit=runner-lifetime /sbin/shutdown -h now
+# Set this to aws.max_lifetime_seconds of the deployment, 3600..21600. The controller reaps at that age.
+LIFETIME_SECONDS=3600
+systemd-run --on-active="$LIFETIME_SECONDS" --unit=runner-lifetime /sbin/shutdown -h now
 # A job ends at this uptime, 120 seconds before the shutdown above can come.
-JOB_END_UPTIME_SECONDS=3480
+JOB_END_UPTIME_SECONDS=$((LIFETIME_SECONDS - 120))
 # A runner that reports no job inside this window is ended.
 CLAIM_WINDOW_SECONDS=300
 # The controller stores the config after it knows the instance id, so the first

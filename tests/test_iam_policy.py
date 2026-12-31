@@ -348,12 +348,16 @@ class GitHubPolicyTests(unittest.TestCase):
     def test_each_policy_grants_only_its_calls_on_the_runner_configs(self):
         for name, granted in (
             ("github-controller-policy.json", {"ssm:PutParameter", "ssm:AddTagsToResource"}),
-            ("github-parameter-cleanup-policy.json", {"ssm:DeleteParameter"}),
-            ("github-worker-policy.json", {"ssm:GetParameter"}),
+                        ("github-worker-policy.json", {"ssm:GetParameter"}),
         ):
             with self.subTest(name):
                 (statement,) = statements(load(POLICY_DIR / name))
                 self.assertEqual((set(actions(statement)), resources(statement)), (granted, [self.PARAMETERS]))
+
+    def test_the_cleanup_policy_only_lists_and_deletes_the_runner_configs(self):
+        (statement,) = statements(load(POLICY_DIR / "github-parameter-cleanup-policy.json"))
+        self.assertEqual(set(actions(statement)), {"ssm:DeleteParameter", "ssm:GetParametersByPath"})
+        self.assertEqual(sorted(resources(statement)), [self.PARAMETERS.removesuffix("/*"), self.PARAMETERS])
 
     def test_a_worker_reads_only_the_config_tagged_with_its_own_arn(self):
         (statement,) = statements(load(POLICY_DIR / "github-worker-policy.json"))

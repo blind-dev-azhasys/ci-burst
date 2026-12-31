@@ -50,14 +50,14 @@ the Spot notice and the console markers.
   Job code can read both. The config is good for one runner.
 - The `one-job` marker reports the runner process. It never reports the job result.
 
-Not built: a worker image with `actions/runner` in `/var/lib/actions-runner`, owned by the `runner`
-account (manual, `docs/github.md`), and deletion of used parameters.
+`provision.sh` installs `actions/runner` in `/var/lib/actions-runner`, owned by the `runner` account.
+No image has been built from it.
 
 ## Stale runners
 
 `prune-registrations` uses the Forgejo clocks: a `ci-burst-i-...` runner that is offline and not busy
 one lifetime plus the margin after first sight is deleted after a second read. The name stands in for
-the Forgejo uuid. SSM parameters are not deleted.
+the Forgejo uuid. The same run deletes the SSM parameters older than that clock.
 
 ## Storing the config
 

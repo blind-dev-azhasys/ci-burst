@@ -4,8 +4,14 @@
     {
       "Sid": "DeleteRunnerConfigs",
       "Effect": "Allow",
-      "Action": "ssm:DeleteParameter",
-      "Resource": "arn:aws:ssm:eu-central-1:123456789012:parameter/ci-burst/runner/jitconfig/*"
+      "Action": [
+        "ssm:DeleteParameter",
+        "ssm:GetParametersByPath"
+      ],
+      "Resource": [
+        "arn:aws:ssm:eu-central-1:123456789012:parameter/ci-burst/runner/jitconfig",
+        "arn:aws:ssm:eu-central-1:123456789012:parameter/ci-burst/runner/jitconfig/*"
+      ]
     }
   ]
 }
