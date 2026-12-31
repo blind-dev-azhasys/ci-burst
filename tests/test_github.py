@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import re
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -343,6 +344,29 @@ class SsmCleanupTests(unittest.TestCase):
         self.assertEqual(store.stale(200), ["i-0123456789abcdef1"])
         self.assertTrue(all(request["WithDecryption"] is False for request in client.requests))
         store.delete("i-0123456789abcdef0")
+
+
+class LifetimeTests(unittest.TestCase):
+    def config(self, seconds, *, github):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = github_config(directory.name, live=True) if github else Path(write_config(directory.name))
+        text, count = re.subn(r"max_lifetime_seconds = \d+", f"max_lifetime_seconds = {seconds}", path.read_text())
+        self.assertEqual(count, 1)
+        path.write_text(text)
+        return load(path)
+
+    def test_only_a_github_deployment_may_run_longer_than_an_hour(self):
+        for seconds in (3600, 21600):
+            self.config(seconds, github=True).require_worker_lifetime()
+        for seconds, github in ((3599, True), (21601, True), (7200, False)):
+            with self.subTest(seconds=seconds, github=github), self.assertRaises(ConfigRefusal):
+                self.config(seconds, github=github).require_worker_lifetime()
+
+    def test_the_prune_waits_for_the_configured_lifetime(self):
+        self.assertEqual(self.config(7200, github=True).worker_lifetime_seconds, 7200)
+        self.assertEqual(self.config(600, github=True).worker_lifetime_seconds, 3600)
+        self.assertEqual(self.config(7200, github=False).worker_lifetime_seconds, 3600)
 
 
 class GitHubPruneTests(unittest.TestCase):

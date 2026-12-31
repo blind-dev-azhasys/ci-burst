@@ -25,7 +25,7 @@ import re
 import time
 from pathlib import Path
 
-from .config import REGISTRATION_STATE_FILE as STATE_FILE, WORKER_LIFETIME_SECONDS
+from .config import REGISTRATION_STATE_FILE as STATE_FILE
 from .errors import ConfigRefusal, ObservationRefusal, Refusal
 from .export import _read_event_file, _refuse_constant, _refuse_repeated_member, _write_atomic
 from .forgejo import _FORBIDDEN_DETAILS, _configured_token, ForgejoObserver, ForgejoRegistrations, UrllibTransport
@@ -70,7 +70,7 @@ def prune(config, *, apply=False, clock=time.time, observer=None, client=None, s
     stored, state_reset = _read_state(path)
     ours = [registration for registration in listed if _ours(registration, config)]
     tracked = {registration.id: _first_seen(registration, stored, now) for registration in ours}
-    threshold = WORKER_LIFETIME_SECONDS + settings.margin_seconds
+    threshold = config.worker_lifetime_seconds + settings.margin_seconds
     due = sorted(
         (r for r in ours if r.status == "offline" and now - tracked[r.id][1] >= threshold),
         key=lambda r: (tracked[r.id][1], r.id),
@@ -108,7 +108,7 @@ def _delete_parameters(store, before, cap, apply, report):
     """Delete up to ``cap`` runner configs older than the threshold: their workers have ended.
 
     The age is enough, whatever became of the registration: a worker reads its config at boot and lives
-    at most ``WORKER_LIFETIME_SECONDS``. A failure is reported and leaves the registration prune as it is.
+    at most one lifetime. A failure is reported and leaves the registration prune as it is.
     """
     parameters = report["parameters"] = {"would_delete": [], "deleted": []}
     try:

@@ -86,7 +86,7 @@ REASONS = {
     "CONFIG_INVALID": ("A configuration value is not accepted.", "Fix the field that the detail names."),
     "ZONE_CANDIDATES_INVALID": ("The availability-zone list is malformed.", "Fix the field that the detail names."),
     "INSTANCE_TYPES_INVALID": ("The instance-type list is malformed.", "Fix the field that the detail names."),
-    "WORKER_LIFETIME_MISMATCH": ("aws.max_lifetime_seconds differs from the bootstrap's lifetime.", "Set it to 3600."),
+    "WORKER_LIFETIME_MISMATCH": ("aws.max_lifetime_seconds differs from the bootstrap's lifetime.", "Set it to 3600; with [github], 3600 to 21600."),
     "FORGEJO_CONTRACT_UNQUALIFIED": ("The queue contract is not qualified on a live server.", "Qualify it, see Qualifying live support in docs/contracts.md."),
     "FORGEJO_TOKEN_MISSING": ("The configured token variable or token file is missing or empty.", "Set the source that the detail names."),
     "FORGEJO_TOKEN_INVALID": ("The token holds characters that a header cannot carry, or its token file is unsafe.", "Replace the token or fix the file named by the detail."),

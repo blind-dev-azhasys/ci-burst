@@ -35,6 +35,14 @@ The types are arm64, as the image is. Each deployment has its own `budget` and
 `controller.max_instances` (more than 1 runs that many workers at once), so the spend bound is their sum,
 and all of them share the account's Spot vCPU quota. A job with no matching label starts no worker.
 
+## Jobs longer than one hour
+
+A `[github]` deployment may set `aws.max_lifetime_seconds` from 3600 up to 21600. Set
+`LIFETIME_SECONDS` in `bootstrap-github.sh` to the same value before you publish the launch template; a
+job ends 120 seconds before it. `apply` cannot read that value back: a smaller one ends jobs early, and a
+larger one is cut off by the reaper at the configured age. Each launch reserves the whole lifetime at the
+price ceiling, so raise `budget.allowance` with it. A Spot interruption loses more work on a long job.
+
 ## AWS
 
 Copy these examples from `deploy/iam/` and replace the account, Region and ids:
