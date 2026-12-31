@@ -15,7 +15,7 @@ scheduler:
 - ci-burst owns launch intent, ownership metadata and a conservative forward
   cost commitment.
 
-A release publishes a semantic-version tag, the controller image and an
+A release publishes a semantic-version tag, the controller image, the Python package and an
 immutable GitHub Release. Warm worker images, deployment, and live Forgejo
 qualification each have their own approval and evidence. A green validation
 run establishes source behavior.
@@ -82,6 +82,7 @@ When something is wrong, run `ci-burst explain` and open
 | [state.md](state.md) | the ledger, unresolved launch intents, ownership scope and tags |
 | [scheduling.md](scheduling.md) | identities, the scheduler, cleanup placement and rollback |
 | [observation.md](observation.md) | worker evidence, events, metrics, the fleet snapshot, [sample alerts](observation.md#sample-alerts) and the registration prune |
+| [notifications.md](notifications.md) | optional messages when the budget is used up, the router is down or a watched type is cheaper |
 | [troubleshooting.md](troubleshooting.md) | symptoms, status and cleanup results, unresolved launches, the futile launch hold |
 
 [deployment.md](deployment.md) sequences an installation, and

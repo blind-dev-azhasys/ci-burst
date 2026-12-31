@@ -73,16 +73,18 @@ default-branch publisher and is distinct from its publisher job completing
 successfully. Native approval requirements remain additional constraints: a
 posted App approval is not proof that GitHub counted it.
 
-- An approval comes from the review bot or from a maintainer (write access or
-  higher) who is not the author of the pull request. Its last line must be
-  `Reviewed-Head: <full head SHA>`, and it must not be edited later. A new head
-  needs a new approval, and so does a change of the base branch.
+- Every merge needs an approval from the review bot's App, also when a
+  maintainer clicks Merge. An approval from a maintainer does not replace it.
+- A pull request from an author without write access also needs an approval of
+  the same head from a maintainer, after the approval of the App.
+- The last line of each approval must be `Reviewed-Head: <full head SHA>`, and
+  the approval must not be edited later. A new head needs a new approval, and so
+  does a change of the base branch.
 - A change request from an eligible reviewer blocks the merge. A dismissed
   approval or unreadable evidence is a refusal. There is no dependency-bot or
   release-PR review exemption: the release pull request needs CI and an
   exact-head approval like every other PR, and a maintainer merges it.
-- A maintainer can click Merge only when all effective rules pass. Automation
-  merges only with the review bot's own approval of the current head.
+- A maintainer can click Merge only when all effective rules pass.
 
 Automation's merge scope is exactly the ordinary-path allowlist: `README.md`,
 `CHANGELOG.md`, the 17 explicit `docs/*.md` files, the named OpenSpec proposal,
@@ -107,10 +109,14 @@ may take until the next successful sweep to appear.
 ### The merge automation kill-switch
 
 The repository variable `MERGE_GUARD_ACTIVE` stays `true` while
-`merge-guard review` and `merge-guard merge` are active. Setting it to any
-other value pauses both workflows as an emergency kill-switch. Only the
-maintainer changes the variable. `.github/merge-guard.toml` is the sole owner
+`merge-guard review`, `merge-guard merge` and `merge-guard advance` are active.
+Setting it to any other value pauses all three as an emergency kill-switch. Only
+the maintainer changes the variable. `.github/merge-guard.toml` is the sole owner
 of the merge policy.
+
+After each merge run, `merge-guard advance` updates one approved pull request of
+this repository that is behind `main`, so that its checks run again. It never
+merges.
 
 ### Maintainer-controlled activation and rollback
 
@@ -150,9 +156,10 @@ The tag starts [`release.yml`](.github/workflows/release.yml), which uses the
 shared release actions of [merge-guard](https://github.com/mikomiel/merge-guard).
 It refuses a tag whose commit is not on `main` or whose version differs from the
 manifest or `pyproject.toml`. It publishes `ghcr.io/mikomiel/ci-burst:MAJOR.MINOR.PATCH`
-for amd64 and arm64 with an SBOM and a build attestation, and the immutable GitHub
-Release last. To continue a failed release, run its failed jobs again, or start a
-new run on the same tag:
+for amd64 and arm64 with an SBOM and a build attestation, then the wheel and the sdist
+on [PyPI](https://pypi.org/project/ci-burst/), and last the immutable GitHub Release
+with the same files. To continue a failed release, run its failed jobs again, or
+start a new run on the same tag:
 
 ```sh
 gh workflow run release.yml --ref vMAJOR.MINOR.PATCH
@@ -160,6 +167,12 @@ gh workflow run release.yml --ref vMAJOR.MINOR.PATCH
 
 GitHub creates the package as private, so the first release stops at the anonymous
 pull. Make the package `ci-burst` public, then run the failed jobs again.
+
+The `pypi` job uses no stored token. PyPI trusts the file name `release.yml` and the
+environment `pypi` of this repository. That environment must exist before the first
+release and must allow only tags that match `v*`: GitHub creates a missing environment
+without that limit. PyPI never accepts the same file name twice, so correct a bad version
+with the next release and mark the bad one as yanked.
 
 Before 1.0, a `feat` commit is a minor release, a `fix` or `perf` commit is a
 patch, and a breaking change is a minor release. A released section lists
@@ -188,7 +201,7 @@ access token stored in the `RELEASE_PLEASE_TOKEN` secret; the default
 trigger the pull-request workflows, so the required checks would never run.
 
 `CHANGELOG.md` records released source history, never deployment or runtime
-evidence. A release publishes the image and nothing else: deployment and cloud
+evidence. A release publishes the image and the package: deployment and cloud
 decisions remain separate operator decisions and are not authorized by it.
 
 ## Checks

@@ -36,9 +36,6 @@ SUPPORTED_CONTRACTS = {
 
 QUALIFICATIONS = ("fixtures-only", "live-verified")
 
-#: The largest ``controller.max_instances``. ``report`` holds its history records to the same bound.
-MAX_INSTANCES = 16
-
 _DEPLOYMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _REPOSITORY = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _REGION = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d$")
@@ -72,6 +69,9 @@ MAX_INSTANCE_TYPE_LENGTH = 64
 #: every configured type in every configured zone, so the bound keeps those
 #: synchronous provider reads predictable.
 _MAX_INSTANCE_TYPES = 4
+#: ``export`` reads the watched types in the same request as the listed ones.
+MAX_WATCHED_TYPES = 8
+DEFAULT_WATCH_SAVING_PERCENT = 5
 #: The worker's own lifetime. ``deploy/runner/bootstrap.sh`` arms its shutdown with this literal and ends
 #: its job earlier; a test compares the two. ``apply`` admits only under it (``Config.require_worker_lifetime``, #138).
 WORKER_LIFETIME_SECONDS = 3600
@@ -111,9 +111,9 @@ class WorkerConfig:
 class ControllerConfig:
     """How many owned workers one deployment may run at once, and for how long.
 
-    The default of one preserves the original single-slot behaviour; the
-    supported range is small on purpose, because every slot is a separate
-    reservation against the same allowance.
+    The default of one preserves the original single-slot behaviour. There is no
+    upper limit, because every slot is a separate reservation against the same
+    allowance.
 
     ``pass_deadline_seconds`` bounds one ``apply`` pass, including its provider
     reads. Its accepted range is 30..290. The default leaves room below the
@@ -175,6 +175,11 @@ class AwsConfig:
     profile: str | None
     #: ``None`` when the key is absent: ``export`` reads and publishes nothing about a router.
     router_instance_id: str | None = None
+    #: A listed type this many percent cheaper than the first goes first; 0 keeps the listed order.
+    prefer_cheaper_by_percent: int = 0
+    #: Types whose price ``export`` compares with the listed ones; none of them is a candidate of a new launch.
+    watch_instance_types: tuple = ()
+    watch_saving_percent: int = DEFAULT_WATCH_SAVING_PERCENT
 
 
 @dataclass(frozen=True)
@@ -215,6 +220,13 @@ class Config:
     state: StateConfig
     #: ``None`` when the ``[registration_cleanup]`` table is absent: no prune.
     registration_cleanup: RegistrationCleanupConfig | None = None
+    #: The files of each configured channel, or ``None`` when ``[notify]`` is absent: no message.
+    notify: dict | None = None
+
+    @property
+    def forge_timeout_seconds(self):
+        """The timeout of one request to the forge."""
+        return self.forgejo.timeout_seconds
 
     @property
     def hourly_ceiling(self):
@@ -271,7 +283,7 @@ def _string(table, key, where, *, required=True, pattern=None, pattern_name=""):
     return value
 
 
-def _integer(table, key, where, *, minimum, maximum, required=True):
+def _integer(table, key, where, *, minimum, maximum=None, required=True):
     value = table.get(key)
     if value is None:
         if required:
@@ -279,8 +291,8 @@ def _integer(table, key, where, *, minimum, maximum, required=True):
         return None
     if type(value) is not int:
         _fail(f"{where}.{key}", "must be an integer")
-    if not minimum <= value <= maximum:
-        _fail(f"{where}.{key}", f"must be between {minimum} and {maximum}")
+    if value < minimum or (maximum is not None and value > maximum):
+        _fail(f"{where}.{key}", f"must be at least {minimum}" if maximum is None else f"must be between {minimum} and {maximum}")
     return value
 
 
@@ -410,12 +422,15 @@ def _instance_types(aws_table):
     listed = aws_table.get("instance_types")
     if listed is None:
         return ()
+    return _type_names(listed, where, _MAX_INSTANCE_TYPES)
+
+
+def _type_names(listed, where, maximum):
+    """Return a non-empty, bounded list of unique instance type names as a tuple."""
     if not isinstance(listed, list) or not listed:
         _instance_types_refusal(where, "must be a non-empty array of instance type names")
-    if len(listed) > _MAX_INSTANCE_TYPES:
-        _instance_types_refusal(
-            where, f"must list at most {_MAX_INSTANCE_TYPES} instance types"
-        )
+    if len(listed) > maximum:
+        _instance_types_refusal(where, f"must list at most {maximum} instance types")
     seen = set()
     for index, entry in enumerate(listed):
         if not isinstance(entry, str) or not INSTANCE_TYPE_PATTERN.fullmatch(entry) or len(entry) > MAX_INSTANCE_TYPE_LENGTH:
@@ -486,6 +501,37 @@ def _registration_cleanup(raw, forgejo, ledger, config_path):
     )
 
 
+#: The files of each notification channel: the required keys, then the optional ones.
+_NOTIFY_KEYS = {
+    "apprise": (("url_file",), ()),
+    "ntfy": (("url_file",), ("token_file",)),
+    "pushover": (("token_file", "user_file"), ()),
+}
+
+
+def _notify(raw):
+    """Return ``{channel: {key: path}}``, or ``None`` when the ``[notify]`` table is absent."""
+    if "notify" not in raw:
+        return None
+    table = _table(raw["notify"], "notify", _NOTIFY_KEYS)
+    if not table:
+        _fail("notify", "needs at least one channel table")
+    channels = {}
+    for channel, value in table.items():
+        where = f"notify.{channel}"
+        required, optional = _NOTIFY_KEYS[channel]
+        value = _table(value, where, required + optional)
+        channels[channel] = {}
+        for key in required + optional:
+            path = _string(value, key, where, required=key in required)
+            if path is None:
+                continue
+            if not os.path.isabs(path):
+                _fail(f"{where}.{key}", "must be an absolute path")
+            channels[channel][key] = Path(path)
+    return channels
+
+
 def load(path):
     """Load and validate a configuration file, or raise ``ConfigRefusal``."""
     config_path = Path(path)
@@ -501,7 +547,7 @@ def load(path):
     _table(
         raw,
         "config",
-        ("deployment", "controller", "forgejo", "worker", "aws", "budget", "state", "registration_cleanup"),
+        ("deployment", "controller", "forgejo", "worker", "aws", "budget", "state", "registration_cleanup", "notify"),
     )
 
     deployment = _string(raw, "deployment", "config", pattern=_DEPLOYMENT, pattern_name="a tag-safe name")
@@ -512,7 +558,7 @@ def load(path):
         ("max_instances", "pass_deadline_seconds", "claim_grace_seconds", "min_queue_wait_seconds"),
     )
     max_instances = _integer(
-        controller_table, "max_instances", "controller", minimum=1, maximum=MAX_INSTANCES, required=False
+        controller_table, "max_instances", "controller", minimum=1, required=False
     )
     pass_deadline_seconds = _integer(
         controller_table,
@@ -599,6 +645,9 @@ def load(path):
             "availability_zone",
             "availability_zones",
             "instance_types",
+            "prefer_cheaper_by_percent",
+            "watch_instance_types",
+            "watch_saving_percent",
             "launch_template_name",
             "launch_template_version",
             "max_spot_price",
@@ -612,6 +661,18 @@ def load(path):
     launch_template_version = _integer(aws_table, "launch_template_version", "aws", minimum=1, maximum=10_000)
     zones = _zone_candidates(aws_table, region, launch_template_version)
     instance_types = _instance_types(aws_table)
+    prefer_cheaper = _integer(aws_table, "prefer_cheaper_by_percent", "aws", minimum=0, maximum=99, required=False) or 0
+    if prefer_cheaper and len(instance_types) < 2:
+        _fail("aws.prefer_cheaper_by_percent", "above 0 needs aws.instance_types with at least two types")
+    watched = aws_table.get("watch_instance_types", [])
+    watched = () if watched == [] else _type_names(watched, "aws.watch_instance_types", MAX_WATCHED_TYPES)
+    if watched and not instance_types:
+        _fail("aws.watch_instance_types", "needs a non-empty aws.instance_types to compare with")
+    if set(watched) & set(instance_types):
+        _fail("aws.watch_instance_types", "must not name a type of aws.instance_types")
+    watch_saving = _integer(aws_table, "watch_saving_percent", "aws", minimum=1, maximum=99, required=False)
+    if watch_saving is not None and not watched:
+        _fail("aws.watch_saving_percent", "needs aws.watch_instance_types")
     profile = aws_table.get("profile")
     if profile is not None and (not isinstance(profile, str) or not profile):
         _fail("aws.profile", "must be a non-empty string when set")
@@ -638,6 +699,9 @@ def load(path):
             pattern=_INSTANCE,
             pattern_name="an EC2 instance id",
         ),
+        prefer_cheaper_by_percent=prefer_cheaper,
+        watch_instance_types=watched,
+        watch_saving_percent=DEFAULT_WATCH_SAVING_PERCENT if watch_saving is None else watch_saving,
     )
 
     budget_table = _table(
@@ -674,4 +738,5 @@ def load(path):
         budget=budget,
         state=state,
         registration_cleanup=_registration_cleanup(raw, forgejo, database, config_path),
+        notify=_notify(raw),
     )

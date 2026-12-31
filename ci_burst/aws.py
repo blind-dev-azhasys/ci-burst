@@ -12,6 +12,7 @@ use to exercise pagination and response parsing without any SDK.
 """
 
 import contextlib
+import itertools
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,6 +28,9 @@ OPERATION_TAG = "ci-burst:operation"
 EXPIRES_TAG = "ci-burst:expires-at"
 
 MAX_INVENTORY_PAGES = 20
+
+#: AWS refuses a request that names more instance identifiers than this.
+MAX_REQUEST_IDS = 1000
 
 #: One console read is bounded so a single image cannot turn an observation run
 #: into an unbounded download. The provider caps the same call at this size, but
@@ -321,6 +325,27 @@ class Aws:
             self._clock(),
         )
 
+    def spot_quotes(self, instance_types, availability_zones, *, deadline=None):
+        """The newest price of each type in each zone from one paged read; a pair without a price is absent."""
+        entries = self._pages(
+            "describe_spot_price_history",
+            "DescribeSpotPriceHistory",
+            [{"Name": "availability-zone", "Values": list(availability_zones)}],
+            lambda response: response.get("SpotPriceHistory") or [],
+            deadline=deadline,
+            InstanceTypes=list(instance_types),
+            ProductDescriptions=["Linux/UNIX"],
+            # The answer also has the last change before this time, which is the price in effect then.
+            StartTime=datetime.fromtimestamp(self._clock() - self._config.aws.price_max_age_seconds, timezone.utc),
+        )
+        observed_at = self._clock()
+        quotes = (
+            _spot_quote(entries, instance_type, zone, observed_at)
+            for instance_type in instance_types
+            for zone in availability_zones
+        )
+        return [quote for quote in quotes if quote is not None]
+
     def owned_instances(self, deployment, *, deadline=None):
         filters = [
             {"Name": "tag:" + MANAGED_TAG, "Values": ["true"]},
@@ -345,12 +370,12 @@ class Aws:
         )
         return [identifier for identifier, created in found if created is None or created >= since]
 
-    def _pages(self, method, name, filters, parse, *, deadline=None):
+    def _pages(self, method, name, filters, parse, *, deadline=None, **request):
         """Read every page of one filtered inventory, or refuse."""
         items, token, pages = [], None, 0
         while True:
             self._check_deadline(deadline, name + " page")
-            arguments = {"Filters": filters}
+            arguments = {"Filters": filters, **request}
             if token:
                 arguments["NextToken"] = token
             response = self._call(method, **arguments)
@@ -382,6 +407,9 @@ class Aws:
         identifiers = list(instance_ids)
         if not identifiers:
             return []
+        if len(identifiers) > MAX_REQUEST_IDS:
+            batches = itertools.batched(identifiers, MAX_REQUEST_IDS)
+            return [item for batch in batches for item in self.instances(batch, deadline=deadline)]
         self._check_deadline(deadline, "DescribeInstances by-id read")
         client = self._client()
         try:
@@ -442,9 +470,8 @@ class Aws:
         return identifiers
 
     def terminate(self, instance_ids):
-        if not instance_ids:
-            return {}
-        return self._call("terminate_instances", InstanceIds=list(instance_ids))
+        """Send one request; the caller names at most ``MAX_REQUEST_IDS`` instances."""
+        self._call("terminate_instances", InstanceIds=list(instance_ids))
 
 
 def _sdk_config(**overrides):

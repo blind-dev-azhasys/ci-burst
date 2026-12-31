@@ -300,6 +300,13 @@ launch_template_version = 3
 # Optional, ordered, at most four. Each type multiplies every candidate into one
 # pool; docs/configuration.md has the instance type rule.
 instance_types = ["m8g.xlarge", "m7g.xlarge"]
+# Optional, 0..99, default 0. A listed type this many percent cheaper than the
+# first goes first; needs at least two types.
+prefer_cheaper_by_percent = 0
+# Optional, at most eight types that are no candidates of a new launch; export
+# reports when one is cheaper. See docs/configuration.md "Watch a type".
+# watch_instance_types = ["m6g.xlarge"]
+# watch_saving_percent = 5
 max_spot_price = "0.1200"
 max_lifetime_seconds = 3600
 profile = "default"
@@ -331,6 +338,10 @@ it only after one burst is understood; the allowance still caps every batch.
 Before you raise it, multiply the value by the vCPUs of the template's instance
 type and add other Spot use in the account. The provider refuses a launch above
 the Spot vCPU quota of the Region.
+In a large fleet, the allowance, this quota and `controller.pass_deadline_seconds`
+limit launches: they go one after another, and the next pass continues. One
+`export` run starts no first console read after 120 seconds, and the
+[report](panel.md) refuses more than 100,000 launches in 30 days.
 [Fleet size and fan-out](admission.md#fleet-size-and-fan-out) owns the admission
 rule.
 
@@ -368,7 +379,9 @@ owns the formulas and the reconciliation with the provider bill.
 Start with the one candidate the scaling policy authorizes. An optional
 `aws.instance_types` list multiplies that candidate over several types, and
 when it is present its order is the priority: workers start on the first listed
-type and a later type is used only after a capacity rejection. The template's
+type and a later type is used only after a capacity rejection. The exception is
+[`aws.prefer_cheaper_by_percent`](configuration.md#prefer-a-cheaper-type), which
+can move a clearly cheaper type to the front. The template's
 own type is then the reference for the type rule and the default when the list is absent; it
 does not decide where workers land.
 

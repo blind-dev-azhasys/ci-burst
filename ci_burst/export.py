@@ -66,6 +66,7 @@ import itertools
 import json
 import math
 import os
+import random
 import re
 import stat
 import sys
@@ -75,8 +76,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import notify
 from .aws import Aws
-from .config import INSTANCE_TYPE_PATTERN, MAX_INSTANCE_TYPE_LENGTH, MAX_INSTANCES
+from .config import INSTANCE_TYPE_PATTERN, MAX_INSTANCE_TYPE_LENGTH
 from .cost import CostModel
 from .errors import ProviderRefusal, Refusal
 from .explain import REASONS
@@ -84,13 +86,12 @@ from .ledger import NONTERMINAL, TERMINAL, Ledger, current_window
 from .money import format_money
 from .pause import Pause, read_pause
 
-#: One run reads at most this many consoles. The budget is spent on records that
-#: can still carry new evidence, live workers first; a run with more candidates
-#: than this defers the terminal surplus to the next run rather than refusing.
-#: Only more unfinished live candidates than the budget refuses, because then the
-#: live evidence itself cannot be covered in one run. It is above the largest fleet, so
-#: a full fleet still leaves reads for ended workers.
-MAX_CONSOLE_READS = MAX_INSTANCES + 4
+#: The smallest read budget of one run. The budget is spent on records that can
+#: still carry new evidence, live workers first; a run with more candidates defers
+#: the terminal surplus to the next run. Above 16 unfinished live workers the budget
+#: is five for each four of them, so ended workers still get reads, and
+#: ``FIRST_READ_SECONDS`` bounds the run.
+MAX_CONSOLE_READS = 20
 
 #: No first read starts this many seconds or more after the first one started, on
 #: a monotonic clock. A read can take 40 seconds to fail, and a run that the
@@ -125,6 +126,10 @@ MAX_ERROR_KINDS = 3
 MAX_EVENTS_BYTES = 4 * 1024 * 1024
 CONFIG_HISTORY_FILE = "config-history.ndjson"
 MAX_CONFIG_HISTORY_BYTES = 256 * 1024
+#: What each notification channel got, beside the record. It is separate from the
+#: record, which is saved before a message goes out and dates the launch hold.
+NOTIFY_STATE_FILE = "notify.json"
+MAX_NOTIFY_STATE_BYTES = 4096
 STATE_RETENTION_SECONDS = 7 * 86400
 STATE_VERSION = 2
 
@@ -488,8 +493,7 @@ def load_state(path):
     repeat would keep a record that the reader would not read, skip the finished
     workers in it and rewrite the file with a fresh heartbeat. The emitted history
     and the cumulative counters start again, as they do when the file is deleted,
-    and the run reads again the consoles that it selects within
-    ``MAX_CONSOLE_READS``.
+    and the run reads again the consoles that it selects within its read budget.
 
     A record whose registration evidence is damaged is kept with the values that
     are valid, its emitted markers and its counted flags. When no registration
@@ -868,6 +872,10 @@ class RunSummary:
     fleet_stale: bool = False
     apply_pass: dict | None = None
     router_running: bool | None = None
+    #: The prices of the listed and watched types; empty without a watch list or a price read.
+    spot_prices: list = field(default_factory=list)
+    #: The watched types that are cheaper enough, with their price and the reference price. ``None`` when not known.
+    cheaper_types: list | None = None
     pause: Pause | None = None
     notes: list = field(default_factory=list)
     duration: float = 0.0
@@ -954,25 +962,22 @@ class Exporter:
         # minutes late. Finished records are never read again.
         candidates = [item for item in instances if not _read_finished(state, item)]
         # First reads are the candidates that no read has seen ended. They are
-        # selected and ordered as on the release that finished a record on its
-        # first final read: live workers first, whose consoles still grow, then terminated ones,
-        # each in provider order. A repeated read of an ended worker, whatever its
+        # selected as on the release that finished a record on its first final read:
+        # live workers first, whose consoles still grow, then terminated ones, each in
+        # provider order. A repeated read of an ended worker, whatever its
         # state now, takes only the capacity that the first reads leave, oldest
         # read first, so it never changes which first reads a run makes.
         first = [item for item in candidates if _ended_record(state, item) is None]
         first.sort(key=lambda item: _normalize_state(item.state) == "terminated")
         repeated = [item for item in candidates if _ended_record(state, item) is not None]
         repeated.sort(key=lambda item: state["instances"][item.instance_id]["seen"])
-        # The one condition worth refusing: more unfinished live candidates than
-        # the whole budget means live evidence cannot be covered in one run.
-        unread_live = [item for item in first if _normalize_state(item.state) != "terminated"]
-        if len(unread_live) > MAX_CONSOLE_READS:
-            raise ProviderRefusal(
-                "console_read_cap_exceeded",
-                f"{len(unread_live)} unfinished non-terminal owned instances exceed the "
-                f"per-run console read budget of {MAX_CONSOLE_READS}",
-            )
-        reading = first[:MAX_CONSOLE_READS]
+        live_first = sum(_normalize_state(item.state) != "terminated" for item in first)
+        budget = max(MAX_CONSOLE_READS, live_first * 5 // 4)
+        reading = first[:budget]
+        if len(reading) > MAX_CONSOLE_READS:
+            # So many reads can run out of time. In a new order on each run, no worker is
+            # left out every time, and a few consoles that hang cannot stop every run.
+            random.Random(current).shuffle(reading)
         # One call for each worker, so that a refused read costs only that worker.
         consoles, read, refused = {}, [], None
         phase_started = self.monotonic()
@@ -993,6 +998,8 @@ class Exporter:
                 # No read answered: refuse and write nothing, so the record ages and the outage shows.
                 raise refused
             summary.notes.append("console_read_failed")
+        # After the consoles and only in what is left of their time, so it costs no worker its read.
+        self._read_prices(summary, phase_started)
         summary.observed = len(instances)
         for instance in instances:
             provider_state = _normalize_state(instance.state)
@@ -1012,15 +1019,50 @@ class Exporter:
         # are optional, so a failure among them is reported and the run ends as the
         # release without them would have ended.
         try:
-            self._read_again(state, summary, instances, repeated[: MAX_CONSOLE_READS - len(reading)],
+            self._read_again(state, summary, instances, repeated[: budget - len(reading)],
                              unread, paths, times, current, started, reads_before)
         except Exception as error:  # noqa: BLE001 - optional work after the published run
             print(f"export: repeated reads stopped: {type(error).__name__}", file=sys.stderr)
             if "console_retry_failed" not in summary.notes:
                 summary.notes.append("console_retry_failed")
+        # Last, so that a slow channel delays none of the files above.
+        failures = self._notify(summary, state_file)
         result = summary.as_dict()
         result["decision"] = "reported"
+        if failures:
+            result["notify_failures"] = failures
         return result
+
+    def _notify(self, summary, state_file):
+        """Send each change of state once to each channel, and return the failures."""
+        if self.config.notify is None:
+            return []
+        failures = []
+        try:
+            path = Path(state_file).parent / NOTIFY_STATE_FILE
+            try:
+                delivered = notify.parse_record(_read_event_file(path, MAX_NOTIFY_STATE_BYTES))
+            except OSError:
+                delivered = {}
+            remaining = summary.remaining_micros
+            # The controller's admission arithmetic: no worst-case launch fits in what remains.
+            used_up = None if remaining is None else remaining < CostModel.from_config(self.config).per_launch_micros()
+            cheaper = summary.cheaper_types
+            states = {
+                "budget_used_up": used_up,
+                "router_down": None if summary.router_running is None else not summary.router_running,
+                "cheaper_type": None if cheaper is None else bool(cheaper),
+            }
+            types = ", ".join(entry["instance_type"] for entry in cheaper or ())
+            failures, kept = notify.deliver(self.config.deployment, self.config.notify, states, delivered, types)
+            for failure in failures:
+                print(f"export: notification by {failure['channel']} failed: {failure['reason']}", file=sys.stderr)
+            if kept != delivered:
+                _write_atomic(path, json.dumps(kept, sort_keys=True) + "\n")
+        except Exception as error:  # noqa: BLE001 - a message never fails the published run
+            print(f"export: notification failed: {type(error).__name__}", file=sys.stderr)
+            summary.notes.append("notify_failed")
+        return failures
 
     def _read_again(self, state, summary, instances, queue, unread, paths, times, now, started, reads_before):
         """Read the queue one console at a time within ``REPEATED_READ_SECONDS``.
@@ -1128,6 +1170,35 @@ class Exporter:
             print(f"export: router read failed: {reason}", file=sys.stderr)
             summary.notes.append("router_state_omitted")
 
+    def _read_prices(self, summary, started):
+        """Read the listed and watched prices once, within ``FIRST_READ_SECONDS`` of ``started``, or add a note."""
+        settings = self.config.aws
+        if not settings.watch_instance_types:
+            return
+        try:
+            quotes = self.aws.spot_quotes(
+                settings.instance_types + settings.watch_instance_types,
+                [candidate.availability_zone for candidate in settings.zones],
+                deadline=self.clock() + FIRST_READ_SECONDS - (self.monotonic() - started),
+            )
+            summary.spot_prices = [
+                {
+                    "instance_type": quote.instance_type,
+                    "availability_zone": quote.availability_zone,
+                    "use": "listed" if quote.instance_type in settings.instance_types else "watched",
+                    "price_micros": quote.price_micros,
+                }
+                for quote in quotes
+                if self.clock() - quote.observed_at <= settings.price_max_age_seconds
+            ]
+            summary.cheaper_types = _cheaper_types(
+                summary.spot_prices, settings.instance_types, settings.watch_saving_percent
+            )
+        except Exception as error:  # noqa: BLE001 - auxiliary evidence, never the run
+            reason = error.reason if isinstance(error, Refusal) else type(error).__name__
+            print(f"export: spot price read failed: {reason}", file=sys.stderr)
+            summary.notes.append("spot_prices_omitted")
+
     def _read_ledger(self, summary, now):
         """Attach budget series when the ledger can be read read-only."""
         ledger = self._ledger
@@ -1190,6 +1261,22 @@ class Exporter:
                     ledger.close()
                 except Exception:  # noqa: BLE001 - closing twice is harmless
                     pass
+
+
+def _cheaper_types(prices, listed, percent):
+    """Compare each watched type with the lowest listed price; ``None`` unless every listed type has a price."""
+    lowest = {}
+    for price in prices:
+        name, micros = price["instance_type"], price["price_micros"]
+        lowest[name] = min(micros, lowest.get(name, micros))
+    if not set(listed) <= set(lowest):
+        return None
+    reference = min(lowest[name] for name in listed)
+    return [
+        {"instance_type": instance_type, "price_micros": micros, "reference_price_micros": reference}
+        for instance_type, micros in lowest.items()
+        if instance_type not in listed and micros * 100 <= reference * (100 - percent)
+    ]
 
 
 def _apply_pass(row):
@@ -1388,16 +1475,26 @@ def refuse_outputs(config, outputs):
     """
     database = config.state.database
     history = Path(outputs["--state-file"]).parent / CONFIG_HISTORY_FILE
-    inputs = [config.path, history] + [
+    inputs = [config.path] + [
         Path(f"{name}{suffix}")
         for name in (database, os.path.realpath(database))
         for suffix in ("", "-wal", "-shm", "-journal", ".lock")
     ]
+    replaced = [history]
+    if config.notify is not None:
+        inputs += [path for files in config.notify.values() for path in files.values()]
+        replaced.append(history.with_name(NOTIFY_STATE_FILE))
+    # The run replaces these files. A symbolic link at the history path is left out, because it only
+    # causes ``config_history_failed``, whatever it names.
+    for path, other in itertools.product(replaced, inputs):
+        if _same_file(path, other) and not (path == history and history.is_symlink()):
+            raise Refusal("OUTPUT_REFUSED", f"{path.name} beside --state-file is a file that the run reads")
+    inputs += replaced
     for option, path in outputs.items():
         if os.path.isdir(os.path.realpath(path)):
             raise Refusal("OUTPUT_REFUSED", f"{option} is a directory")
         if any(_same_file(path, other) for other in inputs):
-            raise Refusal("OUTPUT_REFUSED", f"{option} is the configuration, a file of the ledger, or the configuration history")
+            raise Refusal("OUTPUT_REFUSED", f"{option} is the configuration, a file of the ledger, the configuration history, or a file of a notification channel")
     for (first, path), (second, other) in itertools.combinations(outputs.items(), 2):
         if _same_file(path, other):
             raise Refusal("OUTPUT_REFUSED", f"{first} and {second} name the same file")
@@ -1423,7 +1520,8 @@ def _config_snapshot(config):
     absent router key adds nothing either, so the digest is that of the releases
     before the key and an update of the program records no change. An absent
     ``token_file`` on either token source adds nothing either, so a ``token_env``
-    configuration keeps the digest of earlier releases.
+    configuration keeps the digest of earlier releases, and so does a
+    deployment without ``[notify]``.
     """
     rest = asdict(config)
     del rest["path"]
@@ -1434,6 +1532,8 @@ def _config_snapshot(config):
         del rest["forgejo"]["token_file"]
     if rest["registration_cleanup"] is not None and rest["registration_cleanup"]["token_file"] is None:
         del rest["registration_cleanup"]["token_file"]
+    if rest["notify"] is None:
+        del rest["notify"]
     for zone in rest["aws"]["zones"]:
         if zone["launch_template_version"] == version:
             zone["launch_template_version"] = None
@@ -1445,6 +1545,15 @@ def _config_snapshot(config):
         "aws.launch_template_version": version,
         "aws.instance_types": list(rest["aws"].pop("instance_types")),
     }
+    # Named only when set, so an update of the program records no change.
+    prefer_cheaper = rest["aws"].pop("prefer_cheaper_by_percent")
+    if prefer_cheaper:
+        snapshot["aws.prefer_cheaper_by_percent"] = prefer_cheaper
+    watched = rest["aws"].pop("watch_instance_types")
+    watch_saving = rest["aws"].pop("watch_saving_percent")
+    if watched:
+        snapshot["aws.watch_instance_types"] = list(watched)
+        snapshot["aws.watch_saving_percent"] = watch_saving
     others = json.dumps(rest, sort_keys=True, default=str).encode("utf-8")
     snapshot["other_settings_sha256"] = hashlib.sha256(others).hexdigest()
     return snapshot
@@ -1757,6 +1866,23 @@ def render_metrics(summary, now, console_reads_total):
             "gauge",
             "1 while the provider reports the configured router as running, else 0; absent when that is not known.",
             [({}, int(summary.router_running))],
+        )
+    if summary.spot_prices:
+        emit(
+            "ci_burst_spot_price_micros",
+            "gauge",
+            "Spot price of one hour of a listed or watched instance type, in micros.",
+            [({key: price[key] for key in ("instance_type", "availability_zone", "use")}, price["price_micros"])
+             for price in summary.spot_prices],
+        )
+    watched = dict.fromkeys(price["instance_type"] for price in summary.spot_prices if price["use"] == "watched")
+    if summary.cheaper_types is not None and watched:
+        cheaper = {entry["instance_type"] for entry in summary.cheaper_types}
+        emit(
+            "ci_burst_cheaper_type_available",
+            "gauge",
+            "1 while a watched type, which is no candidate of a new launch, is cheaper than every listed type by the set percentage.",
+            [({"instance_type": instance_type}, int(instance_type in cheaper)) for instance_type in watched],
         )
     emit(
         "ci_burst_pause_active",
