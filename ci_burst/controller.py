@@ -36,6 +36,7 @@ from .aws import (
     DEPLOYMENT_TAG,
     EXPIRES_TAG,
     MANAGED_TAG,
+    MAX_REQUEST_IDS,
     OPERATION_TAG,
     Aws,
     SpotQuote,
@@ -47,7 +48,7 @@ from .cost import CostModel
 from .credit import evidence as credit_evidence
 from .errors import ConfigRefusal, DeadlineRefusal, PASS_DEADLINE_EXCEEDED, ProviderRefusal, Refusal, StateRefusal
 from .export import _read_event_file, _refuse_constant, _refuse_repeated_member, _write_atomic, default_record_path
-from .forgejo import ForgejoObserver
+from .forge import observer_for
 from .launch_evidence import read_launch_evidence
 from .ledger import Ledger, current_window
 from .money import format_money
@@ -223,7 +224,7 @@ class Controller:
     def __init__(self, config, *, observer=None, aws=None, ledger=None, clock=time.time):
         self.config = config
         self.clock = clock
-        self.observer = observer or ForgejoObserver(config)
+        self.observer = observer or observer_for(config)
         self.aws = aws or Aws(config, clock=clock)
         self.ledger = ledger or Ledger(config.state.database, clock=clock)
         self.cost = CostModel.from_config(config)
@@ -526,7 +527,8 @@ class Controller:
             result["termination_requested"] = []
             cleanup["completed_at"] = self.clock()
             return result
-        identifiers = [item["instance_id"] for item in expired]
+        # One request for each run, so its answer covers all of it; the next run takes the rest.
+        identifiers = [item["instance_id"] for item in expired[:MAX_REQUEST_IDS]]
         result["termination_requested"] = identifiers
         cleanup["requested"] = len(identifiers)
         if identifiers:
@@ -733,7 +735,7 @@ class Controller:
         so a slow or refused read cannot consume the admission budget. A read or
         a write failure is reported in the result and does not refuse the pass.
         """
-        if deadline is not None and deadline - self.clock() < self.config.forgejo.timeout_seconds:
+        if deadline is not None and deadline - self.clock() < self.config.forge_timeout_seconds:
             result["fleet"] = {"available": False, "refusal": {"reason": PASS_DEADLINE_EXCEEDED}}
             return
         try:
@@ -835,6 +837,34 @@ class Controller:
                 reason = "spot_price_unavailable" if quote is None else None
                 plans.append(CandidatePlan(candidate, instance_type, template, quote, reason, refusal))
         return plans
+
+    def _prefer_cheaper(self, plans, decision):
+        """Move the pools of a clearly cheaper listed type to the front.
+
+        The price of a type is the lowest one among its eligible pools, and the
+        reference is the first listed type that has one. A move is named in
+        ``decision``; every other pool keeps its place.
+        """
+        percent = self.config.aws.prefer_cheaper_by_percent
+        if not percent:
+            return plans
+        lowest = {}
+        for name in self.config.aws.instance_types:
+            prices = [plan.quote.price_micros for plan in plans if plan.eligible and plan.instance_type == name]
+            if prices:
+                lowest[name] = min(prices)
+        priced = list(lowest)
+        cheaper = [name for name in priced[1:] if lowest[name] * 100 <= lowest[priced[0]] * (100 - percent)]
+        if not cheaper:
+            return plans
+        moved = min(cheaper, key=lowest.get)
+        decision["price_preference"] = {
+            "instance_type": moved,
+            "price": format_money(lowest[moved]),
+            "reference_instance_type": priced[0],
+            "reference_price": format_money(lowest[priced[0]]),
+        }
+        return sorted(plans, key=lambda plan: plan.instance_type != moved)
 
     def _recent_launches(self, slot, aged_at):
         """Count the launches that each still cover one waiting job.
@@ -1009,7 +1039,7 @@ class Controller:
                 judged.append(replace(plan, reason="spot_price_above_cap"))
             else:
                 judged.append(plan)
-        plans = judged
+        plans = self._prefer_cheaper(judged, decision)
         decision["candidates"] = [plan.as_dict() for plan in plans]
         eligible = [plan for plan in plans if plan.eligible]
         if not eligible:
@@ -1514,7 +1544,7 @@ class Controller:
         for operation in expired:
             instance = inventory.get(operation["operation"])
             if instance is not None and instance.state in ("shutting-down", "terminated"):
-                instance = None
+                continue  # it already ends
             expiry = _expiry(instance) if instance is not None else None
             if instance is None or expiry is None or expiry > now:
                 refused.append({"operation": operation["operation"], "reason": "EXPIRY_EVIDENCE_INVALID"})
@@ -1524,6 +1554,7 @@ class Controller:
             result["expiry_refusals"] = refused
         if not targets:
             return False
+        del targets[MAX_REQUEST_IDS:]  # one request for each pass; the next pass takes the rest
         try:
             self.aws.terminate(targets)
         except ProviderRefusal as refusal:

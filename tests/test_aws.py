@@ -429,6 +429,17 @@ class AdapterTests(unittest.TestCase):
                 CreditSpecification(present=True, value=None),
             )
 
+    def test_an_inventory_request_never_names_more_identifiers_than_the_provider_accepts(self):
+        requests = []
+
+        class Client:
+            def describe_instances(self, InstanceIds):
+                requests.append(len(InstanceIds))
+                return {"Reservations": []}
+
+        Aws(self.config, client=Client()).instances([f"i-{index}" for index in range(1001)])
+        self.assertEqual(requests, [1000, 1])
+
     def test_template_must_terminate_on_shutdown(self):
         self.client.responses = [
             {
@@ -950,6 +961,36 @@ class SdkFailureTests(unittest.TestCase):
             with self.assertRaises(ProviderRefusal) as raised:
                 Aws(self.config).console_output(["i-1"])
         self.assertEqual(raised.exception.reason, "AWS_SDK_UNAVAILABLE")
+
+
+class SpotQuotesTests(unittest.TestCase):
+    def test_one_paged_request_gives_the_newest_price_of_each_type_and_zone(self):
+        now = datetime.fromtimestamp(OBSERVED_AT, timezone.utc)
+        client = mock.Mock()
+        client.describe_spot_price_history.side_effect = [
+            {"SpotPriceHistory": [history("0.030000", now - timedelta(minutes=5))], "NextToken": "more"},
+            # The provider also returns the last change before StartTime.
+            {"SpotPriceHistory": [
+                history("0.020000", now - timedelta(minutes=1)),
+                history("0.010000", now - timedelta(hours=8), zone="eu-central-1b", instance_type="m6g.large"),
+            ]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            config = load(write_config(directory))
+        quotes = Aws(config, client=client, clock=lambda: OBSERVED_AT).spot_quotes(
+            ("t4g.small", "m6g.large"), ["eu-central-1a", "eu-central-1b"]
+        )
+        self.assertEqual(
+            [(quote.instance_type, quote.availability_zone, quote.price_micros) for quote in quotes],
+            [("t4g.small", "eu-central-1a", 20_000), ("m6g.large", "eu-central-1b", 10_000)],
+        )
+        first, second = (call.kwargs for call in client.describe_spot_price_history.call_args_list)
+        self.assertEqual(first["InstanceTypes"], ["t4g.small", "m6g.large"])
+        self.assertEqual(
+            first["Filters"], [{"Name": "availability-zone", "Values": ["eu-central-1a", "eu-central-1b"]}]
+        )
+        self.assertEqual(first["StartTime"], now - timedelta(seconds=config.aws.price_max_age_seconds))
+        self.assertEqual(second, first | {"NextToken": "more"})
 
 
 if __name__ == "__main__":

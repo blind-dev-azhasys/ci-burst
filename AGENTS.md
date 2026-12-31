@@ -33,9 +33,10 @@ npm run check:spec
 
 ## Project shape
 
-- Forgejo is the only scheduler and the only job-result authority. A VM
-  launch is not a passed job.
-- The scope is one Forgejo repository and one AWS Spot backend.
+- The configured forge is the only scheduler and the only job-result authority.
+  A VM launch is not a passed job.
+- The scope is one repository on one forge, and one AWS Spot backend. The
+  accepted forges are Forgejo, GitHub and GitLab. Only Forgejo works today.
 - The controller observes by default. It launches only on an explicit
   `apply`. The shipped `qualification = "fixtures-only"` default blocks
   `apply` until an operator records live qualification evidence.
@@ -49,6 +50,8 @@ npm run check:spec
 
 ## Working contract
 
+- Before a design change, read `docs/decisions/`. If the task conflicts with an active
+  entry, stop and ask the maintainer.
 - Use a task branch and one focused pull request. Keep one writer per branch
   and worktree. Preserve unrelated work.
 - An agent may read the operator panel and run a settings preview. Applying a
@@ -72,9 +75,9 @@ npm run check:spec
   tests, `.github/`, `scripts/`, `deploy/`, the licence and the dependency
   files. Do not narrow that boundary to unblock a pull request.
 - A source change does not authorize a release tag. A maintainer merges the
-  release pull request to authorize the tag, the controller image and the GitHub
-  Release. Neither authorizes a package, a warm worker image, a deployment, a
-  cloud resource, a credential or an IAM change. [Worker image
+  release pull request to authorize the tag, the controller image, the Python
+  package and the GitHub Release. Neither authorizes a warm worker image, a
+  deployment, a cloud resource, a credential or an IAM change. [Worker image
   refresh](#worker-image-refresh) is the one standing exception.
 
 ## Worker image refresh

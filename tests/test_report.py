@@ -309,12 +309,12 @@ class HistoryTests(ReportCase):
         self.assertTrue(history["current_settings_recorded"])
         self.assertNotIn("not in the history yet", self.render().text)
 
-    def test_a_fleet_at_the_ceiling_is_part_of_the_history(self):
+    def test_a_large_fleet_is_part_of_the_history(self):
         self.record(NOW - 100)
-        self.record(NOW, controller={"max_instances": 16})
+        self.record(NOW, controller={"max_instances": 17})
         history = self.build()["history"]
         self.assertEqual(history["damaged_lines"], 0)
-        self.assertEqual([(c["old"], c["new"]) for c in history["changes"]], [(1, 16)])
+        self.assertEqual([(c["old"], c["new"]) for c in history["changes"]], [(1, 17)])
 
     def test_only_a_change_that_is_still_in_force_has_a_command_that_restores_it(self):
         for workers, price in ((6, "0.1200"), (4, "0.1200"), (2, "0.0850")):
@@ -355,7 +355,7 @@ class HistoryTests(ReportCase):
                 {"budget.allowance": "1$(reboot)"}, {"budget.allowance": "9" * 3000}, {"aws.max_spot_price": 1.5},
                 {"aws.instance_types": [HOSTILE]}, {"aws.instance_types": "m8g.xlarge"},
                 {"aws.launch_template_version": 10**9}, {"other_settings_sha256": HOSTILE}, {"ts": HOSTILE},
-                {"controller.max_instances": 17}, {"controller.min_queue_wait_seconds": 3601},
+                {"controller.max_instances": 0}, {"controller.min_queue_wait_seconds": 3601},
                 {"aws.launch_template_version": 0}, {"aws.instance_types": None},
             )),
         ]
@@ -473,6 +473,21 @@ class PageTests(ReportCase):
 
     def test_the_page_says_how_it_ages(self):
         self.assertRegex(self.render().text, r"more than 15 minutes ago.*old")
+
+    def test_a_change_of_the_price_preference_is_shown_in_both_directions(self):
+        types = {"instance_types": ["m8g.xlarge", "r8g.xlarge"]}
+        self.record(NOW - 200, aws=types)
+        self.record(NOW - 100, aws=types | {"prefer_cheaper_by_percent": 5})
+        self.record(NOW, aws=types)
+        built = self.build()
+        history = built["history"]
+        self.assertEqual(
+            [(change["setting"], change["old"], change["new"]) for change in history["changes"]],
+            [("aws.prefer_cheaper_by_percent", 5, 0), ("aws.prefer_cheaper_by_percent", 0, 5)],
+        )
+        self.assertTrue(history["current_settings_recorded"])
+        self.assertEqual(history["damaged_lines"], 0)
+        self.assertEqual(built["settings"]["aws.prefer_cheaper_by_percent"], 0)
 
     def test_each_setting_has_its_value_and_a_sentence(self):
         self.configure(
@@ -701,6 +716,24 @@ class CommandTests(ReportCase):
     def test_the_time_of_the_page_is_the_time_of_the_run(self):
         made = json.loads(self.run_cli()[1])["generated_at"]
         self.assertLess(abs(time.time() - report._seconds(made)), 60)
+
+
+class WatchedTypeReportTests(ReportCase):
+    def test_the_watch_settings_are_shown_and_recorded_only_when_set(self):
+        types = {"instance_types": ["m8g.xlarge"]}
+        self.record(NOW - 100, aws=types)
+        self.assertNotIn("aws.watch_", self.history.read_text())
+        self.record(NOW, aws=types | {"watch_instance_types": ["m6g.xlarge"], "watch_saving_percent": 7})
+        built = self.build()
+        self.assertEqual(built["history"]["damaged_lines"], 0)
+        self.assertTrue(built["history"]["current_settings_recorded"])
+        self.assertEqual(
+            [(change["setting"], change["old"], change["new"]) for change in built["history"]["changes"]],
+            [("aws.watch_instance_types", [], ["m6g.xlarge"]), ("aws.watch_saving_percent", 5, 7)],
+        )
+        self.assertEqual(built["settings"]["aws.watch_instance_types"], ["m6g.xlarge"])
+        self.assertEqual(built["settings"]["aws.watch_saving_percent"], 7)
+        self.assertIn("none &rarr; m6g.xlarge", report.render_html(built))
 
 
 if __name__ == "__main__":

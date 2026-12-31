@@ -18,15 +18,17 @@ python -m ci_burst export --config deployment.toml --state-file PATH \
 A run also keeps the [configuration history](panel.md) beside the state file.
 
 `export` refuses (`OUTPUT_REFUSED`, exit 2) before it reads the ledger or the
-provider or writes a file if either condition holds:
+provider or writes a file if one of these conditions holds:
 
 - `--metrics-file`, `--events-file` or `--state-file` names a directory, the
   configuration file, the ledger, its `-wal`, `-shm`, `-journal` or `.lock`
   file, or the configuration history beside the state file.
 - Two output options name the same file. The message names both options.
   Choose separate paths and retry. Check the defaults above if you omit an option.
+- The configuration history beside the state file is a hard link to the
+  configuration file, a file of the ledger or a file of a notification channel.
 
-Both checks follow symbolic and hard links. Distinct files beside the ledger
+The first two checks follow symbolic and hard links. Distinct files beside the ledger
 are allowed.
 
 **One writer.** A set of export files (the record, the configuration history, the
@@ -201,9 +203,9 @@ record under the epoch.
 
 | Bound | Value |
 | --- | --- |
-| console reads per run | 20, four more than the largest `controller.max_instances`, over the records that can still carry new evidence |
+| console reads per run | 20, or five for each four unfinished live workers when that is more, over the records that can still carry new evidence |
 | non-terminal owned instances | above `controller.max_instances`: reported with `above_configured_limit` |
-| unfinished live workers per run | refused above that budget (`console_read_cap_exceeded`) |
+| time for first reads | no first read starts 120 seconds or more after the first one |
 | bytes read per console | the last 64 KiB |
 | error kinds per instance | 3 |
 | published console text | none |
@@ -229,7 +231,9 @@ marker counts too, so a damaged or future-dated record whose exit code the loade
 cleared is finished: its console is not read again and it stays no evidence.
 A first read is a worker that no read has seen ended; every other candidate is
 a repeated read, whatever its state now. First reads go first: live workers, whose consoles
-still grow, then terminated ones, each in provider order. A `stopped` worker
+still grow, then terminated ones, each in provider order. A run with more than 20 first
+reads makes them in a new random order, so a run that ends at the time limit does not
+leave out the same workers each time. A `stopped` worker
 counts as live for its first read in that state. Repeated reads take only the
 capacity that first reads leave, oldest read first, one at a time, and all
 within 20 seconds of their start (on a monotonic clock): a read still in flight
@@ -246,9 +250,9 @@ on every run. A steady inflow of newly ended workers can still defer an
 already-read one until the provider drops it, and it is then counted under the
 one-hour rule.
 
-A run whose unfinished non-terminal candidates fit within the budget but whose
-candidate list exceeds it defers the surplus terminal history with the note
-`console_read_deferred`, and a later run picks it up while it is still visible.
+A run with more candidates than its read budget defers the surplus terminal
+history with the note `console_read_deferred`, and a later run picks it up while
+it is still visible.
 A deferred run is partial observation: the note is the
 signal, and the run must not be read as complete evidence.
 
@@ -263,14 +267,14 @@ fleet. Each worker's record holds in `console` what its last read gave: `read`
 (text), `empty` (no text) or `failed` (refused, or a repeated read that did not
 answer in time). A worker that no read ever answered has no record.
 
-The read budget does not follow the configured fleet size. A deployment running
-more non-terminal owned workers than its configured `controller.max_instances`
-is a supported drain, not a refusal: the run reports `above_configured_limit` and
-still writes both artefacts. `shutting-down`, `stopping` and `stopped` still
-occupy a slot, so the count matches the controller's. The only refusal is the
-read budget itself: when more unfinished non-terminal workers than that are
-candidates, live evidence cannot be covered in one run and the command refuses
-(`console_read_cap_exceeded`, exit 2, nothing written).
+The read budget follows the unfinished live workers, not the configured fleet
+size. It selects each of them and some ended workers, and the 120 seconds of the
+first reads bound the run. A deployment running more non-terminal owned workers
+than its configured
+`controller.max_instances` is a supported drain: the run reports
+`above_configured_limit` and still writes both artefacts. `shutting-down`,
+`stopping` and `stopped` still occupy a slot, so the count matches the
+controller's.
 
 An instance without the ownership tags — a hand-launched canary — is invisible
 here on purpose; read its console directly with the provider CLI instead. The one
@@ -371,6 +375,13 @@ runner counts in `offline_registrations`. No registration counts twice.
 `idle_registrations` is still the estimate above. It is not the number of
 registrations that Forgejo reports as `idle`, and no metric is added for that
 status.
+
+Forgejo returns the list in pages, and the read follows them to the end. A page
+that is refused, or a list that takes longer than `forgejo.timeout_seconds`,
+refuses the whole read. Forgejo sorts the list by the last contact of each runner,
+so a runner can move between two pages during the read. It counts once, and the
+pages are read again while the list is shorter than the total that Forgejo reports.
+A runner that registers or ends during the read can still change the count by one.
 
 Any status other than these three refuses the whole read with
 `FORGEJO_RUNNERS_UNKNOWN_STATUS`. A status that is not a string, and a missing
@@ -479,6 +490,29 @@ The value 1 does not prove that a worker has a path out: the forwarding or the t
 can fail on a running instance. The instance id is not in the series, the events or
 the panel.
 
+## Spot prices of watched types
+
+With [`aws.watch_instance_types`](configuration.md#watch-a-type), each `export` run reads
+the Spot prices of the listed and watched types in one `ec2:DescribeSpotPriceHistory`
+request (more pages only when the answer is long).
+
+| Series | Meaning |
+| --- | --- |
+| `ci_burst_spot_price_micros{instance_type,availability_zone,use}` | the price of one hour, in micros; `use` is `listed` or `watched` |
+| `ci_burst_cheaper_type_available{instance_type}` | 1 when the watched type is cheaper by `aws.watch_saving_percent`, else 0 |
+
+For example, with an invented price:
+
+```text
+ci_burst_spot_price_micros{deployment="example",instance_type="m6g.xlarge",availability_zone="eu-central-1a",use="watched"} 19000
+ci_burst_cheaper_type_available{deployment="example",instance_type="m6g.xlarge"} 1
+```
+
+A type or zone without a current price has no series, never 0. The second series also
+needs a price of every listed type. The read comes after the console reads and uses only
+the time that they left. When the read fails, the run notes `spot_prices_omitted`, keeps every
+other series and does not fail. Without a watch list there is no request and no series.
+
 ## Sample alerts
 
 Each condition is one PromQL expression. It assumes that Prometheus, on a host
@@ -497,6 +531,7 @@ label matcher for each to the conditions that use `absent`.
 | Jobs wait and no worker comes | `(ci_burst_apply_unmet_demand > 0 or (ci_burst_apply_last_decision unless ignoring(decision, reason) ci_burst_apply_unmet_demand)) unless on(deployment) ci_burst_pause_until_timestamp_seconds` | 15m | Read the `reason` label of `ci_burst_apply_last_decision` (`slot_busy` means a full fleet); then `ci-burst explain` and [When nothing launches](troubleshooting.md#when-nothing-launches) |
 | Fleet snapshot is old | `absent(ci_burst_fleet_observation_timestamp_seconds) or time() - ci_burst_fleet_observation_timestamp_seconds > 900` | 5m | `ci-burst status`; then [Fleet snapshot](#fleet-snapshot) |
 | Router is down | `ci_burst_router_running == 0` | 10m | Start the instance, or [replace the router](router.md#8-replacing-or-removing-the-router); after a replacement, check `aws.router_instance_id` |
+| A watched type is cheaper | `ci_burst_cheaper_type_available == 1` | 1h | Information only: check [the conditions for that type](configuration.md#watch-a-type) before you list it |
 | Worker did not register | `increase(ci_burst_worker_unregistered_total[1h]) > 0` | 0m | [Worker evidence](#worker-evidence) |
 | Launch outcome is unknown | `ci_burst_ledger_operations{state="uncertain"} > 0 or ci_burst_ledger_operations{state="intent"} > 0` | 15m | `ci-burst status`; then [Close an unresolved launch](troubleshooting.md#close-an-unresolved-launch) |
 | Cleanup did not run | `absent(node_systemd_timer_last_trigger_seconds{name="ci-burst-reap.timer"}) or time() - node_systemd_timer_last_trigger_seconds{name="ci-burst-reap.timer"} > 900` | 5m | `systemctl list-timers 'ci-burst-*'` on the cleanup host; then [the install steps](container.md#scheduled-operation-with-systemd) |

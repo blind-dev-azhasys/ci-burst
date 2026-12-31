@@ -9,12 +9,16 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const workflow = (name) => parse(readFileSync(resolve(root, '.github/workflows', name), 'utf8'));
 const defaultBranch = '${{ github.event.repository.default_branch }}';
 
-test('the merge-guard kill-switch guards both workflows', () => {
+test('the merge-guard kill-switch guards every workflow', () => {
   const condition = (name, job) => workflow(name).jobs[job].if;
   assert.equal(condition('merge-guard-review.yml', 'gate'), "vars.MERGE_GUARD_ACTIVE == 'true'");
   assert.equal(
     condition('merge-guard-merge.yml', 'merge'),
     "vars.MERGE_GUARD_ACTIVE == 'true' && (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'schedule')",
+  );
+  assert.equal(
+    condition('merge-guard-advance.yml', 'advance'),
+    "vars.MERGE_GUARD_ACTIVE == 'true' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'skipped')",
   );
 });
 
@@ -49,17 +53,48 @@ for (const [file, id, mode, sources, cron, permission] of [
   });
 }
 
-test('both merge-guard workflows run one commit', () => {
-  // The gate and the merger must apply the same rules. The pin itself is not written here.
-  const pin = (name, job) => workflow(name).jobs[job].steps[1].uses;
+test('the advance workflow keeps the App key away from pull requests', () => {
+  const w = workflow('merge-guard-advance.yml');
+  assert.deepEqual(w.on, {
+    workflow_run: { workflows: ['merge-guard merge'], types: ['completed'] },
+    schedule: [{ cron: '37 * * * *' }],
+  });
+  assert.deepEqual(w.permissions, { contents: 'read' });
+  assert.equal(w.concurrency['cancel-in-progress'], false);
+  assert.deepEqual(Object.keys(w.jobs), ['advance']);
+  const job = w.jobs.advance;
+  assert.deepEqual(Object.keys(job).sort(), ['environment', 'if', 'runs-on', 'steps', 'timeout-minutes']);
+  // Only the default branch can use this environment, which holds the key.
+  assert.deepEqual(job.environment, { name: 'merge-guard-advance', deployment: false });
+  const [checkout, token, execute, ...unexpected] = job.steps;
+  assert.deepEqual(unexpected, []);
+  assert.deepEqual(checkout.with, { ref: defaultBranch, 'persist-credentials': false });
+  assert.match(token.uses, /^actions\/create-github-app-token@[a-f0-9]{40}$/);
+  assert.deepEqual(token.with, {
+    'client-id': '${{ vars.ADVANCE_APP_CLIENT_ID }}',
+    'private-key': '${{ secrets.ADVANCE_APP_PRIVATE_KEY }}',
+    'permission-contents': 'write',
+    'permission-pull-requests': 'write',
+    'permission-actions': 'read',
+    'permission-checks': 'read',
+    'permission-issues': 'read',
+    'permission-statuses': 'read',
+  });
+  assert.deepEqual(execute.with, { mode: 'advance', token: '${{ steps.app-token.outputs.token }}' });
+});
+
+test('the merge-guard workflows run one commit', () => {
+  // They must apply the same rules. The pin itself is not written here.
+  const pin = (name, job) => workflow(name).jobs[job].steps.at(-1).uses;
   assert.equal(pin('merge-guard-review.yml', 'gate'), pin('merge-guard-merge.yml', 'merge'));
+  assert.equal(pin('merge-guard-advance.yml', 'advance'), pin('merge-guard-merge.yml', 'merge'));
 });
 
 test('every workflow that wakes merge-guard exists', () => {
   // GitHub ignores an unknown name in `workflow_run` without an error, so a rename would go unnoticed.
   const files = readdirSync(resolve(root, '.github/workflows')).filter((name) => name.endsWith('.yml'));
   const names = files.map((name) => workflow(name).name);
-  for (const file of ['merge-guard-review.yml', 'merge-guard-merge.yml']) {
+  for (const file of ['merge-guard-review.yml', 'merge-guard-merge.yml', 'merge-guard-advance.yml']) {
     for (const source of workflow(file).on.workflow_run.workflows) assert.ok(names.includes(source), source);
   }
 });
@@ -153,26 +188,42 @@ test('release-please observes automated merges and requires its token', () => {
   assert.equal(step.env, undefined);
 });
 
-test('the release publishes the image before the GitHub release and runs no own code', () => {
+test('the release publishes the image and the package before the GitHub release and gives no own code a write token', () => {
   const w = workflow('release.yml');
   assert.deepEqual(w.on, { push: { tags: ['v*.*.*'] }, workflow_dispatch: null });
   assert.deepEqual(w.permissions, {});
-  assert.deepEqual(Object.keys(w.jobs), ['verify', 'image', 'finalize']);
-  const { verify, image, finalize } = w.jobs;
-  assert.deepEqual([verify.needs, image.needs, finalize.needs], [undefined, 'verify', ['verify', 'image']]);
+  assert.deepEqual(Object.keys(w.jobs), ['verify', 'python', 'image', 'pypi', 'finalize']);
+  const { verify, python, image, pypi, finalize } = w.jobs;
+  assert.deepEqual(Object.values(w.jobs).map((job) => job.needs), [
+    undefined, 'verify', ['verify', 'python'], ['python', 'image'], ['verify', 'python', 'image', 'pypi'],
+  ]);
   assert.deepEqual(verify.permissions, { contents: 'read' });
   assert.deepEqual(image.permissions, {
     contents: 'read', packages: 'write', 'id-token': 'write', attestations: 'write',
   });
-  assert.deepEqual(finalize.permissions, { contents: 'write' });
+  assert.deepEqual(python.permissions, { contents: 'read' });
+  assert.deepEqual(finalize.permissions, {
+    contents: 'write', 'id-token': 'write', attestations: 'write',
+  });
   for (const [name, job] of Object.entries(w.jobs)) {
     assert.equal(job.if, undefined, `${name} must not run after a failed job`);
+    if (job === pypi) continue;
     const [step, ...unexpected] = job.steps;
     assert.deepEqual(unexpected, []);
     assert.match(step.uses, new RegExp(`^mikomiel/merge-guard/actions/release-${name}@[a-f0-9]{40}$`));
   }
   assert.deepEqual(image.steps[0].with, { image: 'ghcr.io/mikomiel/ci-burst' });
-  assert.deepEqual(finalize.steps[0].with, { files: 'false' });
+  assert.deepEqual(python.steps[0].with, { command: 'ci-burst --help' });
+  assert.deepEqual(finalize.steps[0].with, { 'pypi-project': 'ci-burst' });
+  // PyPI accepts an upload from this file name and this environment, without a stored token.
+  assert.equal(pypi.environment, 'pypi');
+  assert.deepEqual(pypi.permissions, { 'id-token': 'write' });
+  const [download, upload, ...others] = pypi.steps;
+  assert.deepEqual(others, []);
+  assert.match(download.uses, /^actions\/download-artifact@[a-f0-9]{40}$/);
+  assert.deepEqual(download.with, { name: 'release-python', path: 'dist/' });
+  assert.match(upload.uses, /^pypa\/gh-action-pypi-publish@[a-f0-9]{40}$/);
+  assert.deepEqual(upload.with, { 'skip-existing': true });
 });
 
 // The container image job is a build proof, not a publication path. These
