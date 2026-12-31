@@ -31,6 +31,7 @@ _NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 #: A bare Forgejo label: no executor suffix, and none of the characters that split a label list.
 _QUEUE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _RUNS_ON = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 _IMAGE = re.compile(r"^(host|[a-z0-9][A-Za-z0-9._:/@-]{0,199})$")
 
 
@@ -71,6 +72,8 @@ class Pool:
     max_running: int
     #: Job-name patterns that may overflow; empty: every job with these labels.
     jobs: tuple = ()
+    #: ``(name, value)`` pairs that every job of this pool gets, such as a public package registry.
+    env: tuple = ()
 
     def admits(self, name):
         return not self.jobs or any(fnmatch.fnmatchcase(name, pattern) for pattern in self.jobs)
@@ -216,7 +219,7 @@ def _pools(value, limits):
     for index, raw in enumerate(value):
         where = f"pool[{index}]"
         table = _table(
-            raw, where, ("name", "labels", "runs_on", "image", "job_timeout_minutes", "minute_cost", "max_running", "jobs")
+            raw, where, ("name", "labels", "runs_on", "image", "job_timeout_minutes", "minute_cost", "max_running", "jobs", "env")
         )
         labels = table.get("labels")
         if (
@@ -231,6 +234,11 @@ def _pools(value, limits):
             _fail(f"{where}.jobs", "must be an array of job-name patterns")
         if "jobs" in table and not jobs:
             _fail(f"{where}.jobs", "an empty array would admit every job; remove the key to mean that")
+        env = table.get("env", {})
+        if not isinstance(env, dict) or not all(
+            _ENV.fullmatch(k) and isinstance(v, str) and len(v) <= 500 for k, v in env.items()
+        ):
+            _fail(f"{where}.env", "must be a table of environment variables with string values; never a secret")
         cost = table.get("minute_cost", 1)
         if type(cost) not in (int, float) or not 0.1 <= cost <= 1000:
             _fail(f"{where}.minute_cost", "must be a number from 0.1 to 1000")
@@ -246,6 +254,7 @@ def _pools(value, limits):
                 minute_cost=float(cost),
                 max_running=running or limits.max_running,
                 jobs=tuple(jobs),
+                env=tuple(sorted(env.items())),
             )
         )
     if len({pool.name for pool in pools}) != len(pools):

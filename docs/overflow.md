@@ -33,6 +33,9 @@ shell-style patterns). Labels that your runners share between jobs that need you
 the common case: list the portable jobs in `jobs`, or give them a label of their own. Job names are matched
 across workflows, so keep them distinct.
 
+A job that reads the address of an in-network cache from its environment can be pointed elsewhere with the pool's
+`env` table. The values are visible in the dispatch: never put a secret there.
+
 ## Set up
 
 1. **In the mirrored project**, through a pull request on Forgejo, add

@@ -10,6 +10,7 @@ settled to the minutes that GitHub billed. An unreadable queue or run list start
 """
 
 import fcntl
+import json
 import os
 import sqlite3
 import time
@@ -390,6 +391,7 @@ class Overflow:
                 "handle": handle,
                 "runs_on": pool.runs_on,
                 "labels": pool.runner_labels,
+                "job_env": json.dumps(dict(pool.env)),
                 "job_timeout_minutes": str(pool.job_timeout_minutes),
                 "workflow_timeout_minutes": str(pool.workflow_timeout_minutes),
             })

@@ -144,6 +144,7 @@ class OverflowTest(unittest.TestCase):
         self.assertEqual(first["labels"], "docker:docker://docker.io/library/node:24-trixie,"
                                           "lint:docker://docker.io/library/node:24-trixie")
         self.assertEqual((second["runs_on"], second["labels"]), ("big-16", "docker:host,large:host"))
+        self.assertEqual(first["job_env"], "{}")
         self.assertEqual((second["job_timeout_minutes"], second["workflow_timeout_minutes"]), ("110", "120"))
         self.assertEqual(result["budget"]["used_and_reserved_minutes"], 60 + 120 * 7)
         again = overflow.apply()
@@ -384,6 +385,7 @@ class ConfigTest(unittest.TestCase):
         self.assertIn("job_timeout", self.refused("job_timeout_minutes = 110", "job_timeout_minutes = 360"))
         self.assertIn("cleanup", self.refused('"CLEANUP_TOKEN"', '"QUEUE_TOKEN"'))
         self.assertIn("unknown", self.refused("[limits]", "[limits]\nmax_runing = 1").lower())
+        self.assertIn("env", self.refused('image = "host"', 'image = "host"\nenv = { "A B" = "x" }'))
         self.assertIn("image", self.refused('image = "host"', 'image = "a b"'))
 
     def test_the_shipped_example_loads(self):

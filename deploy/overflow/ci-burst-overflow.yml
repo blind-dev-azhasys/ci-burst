@@ -10,6 +10,7 @@ on:
       handle: {type: string, required: true, description: Forgejo job attempt handle}
       labels: {type: string, required: true, description: Forgejo runner labels}
       runs_on: {type: string, required: true, description: GitHub runner label}
+      job_env: {type: string, required: false, default: "{}", description: environment of the job as JSON}
       job_timeout_minutes: {type: string, required: true, description: limit of the Forgejo job}
       workflow_timeout_minutes: {type: string, required: true, description: limit of this run}
 permissions:
@@ -25,6 +26,7 @@ jobs:
       CIB_HANDLE: ${{ inputs.handle }}
       CIB_LABELS: ${{ inputs.labels }}
       CIB_JOB_TIMEOUT_MINUTES: ${{ inputs.job_timeout_minutes }}
+      CIB_JOB_ENV: ${{ inputs.job_env }}
       CIB_FORGE_URL: ${{ vars.CI_BURST_FORGE_URL }}
       CIB_FORGE_CONNECT: ${{ vars.CI_BURST_FORGE_CONNECT }}
     steps:

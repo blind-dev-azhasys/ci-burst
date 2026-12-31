@@ -16,6 +16,7 @@ jobs:
       CIB_KEY: selftest
       CIB_LABELS: overflow:docker://docker.io/library/node:24-trixie
       CIB_JOB_TIMEOUT_MINUTES: "5"
+      CIB_JOB_ENV: '{"CIB_PROBE": "from-the-pool"}'
       CIB_FORGE_URL: http://forge.ci-burst.test:3000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -41,6 +42,8 @@ jobs:
           echo "::add-mask::$token"
           api() { curl -fsS -H "Authorization: token $token" -H 'Content-Type: application/json' "$base/api/v1/$1" "${@:2}"; }
           api user/repos -d '{"name":"app","auto_init":true,"private":true,"default_branch":"main"}' >/dev/null
+          # The job's lines are single-quoted on purpose: they expand inside the job.
+          # shellcheck disable=SC2016
           workflow=$(printf '%s\n' \
             'on: [push]' \
             'jobs:' \
@@ -49,7 +52,8 @@ jobs:
             '    steps:' \
             '      - uses: actions/checkout@v4' \
             '      - run: test -f README.md' \
-            '      - run: test ! -e /var/run/docker.sock' | base64 -w0)
+            '      - run: test ! -e /var/run/docker.sock' \
+            '      - run: test "$CIB_PROBE" = from-the-pool' | base64 -w0)
           api repos/selftest/app/contents/.forgejo/workflows/probe.yml \
             -d "{\"content\":\"$workflow\",\"message\":\"probe\"}" >/dev/null
           handle=""

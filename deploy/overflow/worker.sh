@@ -84,7 +84,12 @@ prepare() {
 
 # A job container gets no Docker socket and no privilege.
 write_config() {
-  local options=""
+  local options="" envs="{}"
+  if [ -n "${CIB_JOB_ENV:-}" ]; then
+    # JSON is valid YAML, so the checked object goes into the file as it is.
+    envs=$(jq -ce 'if type == "object" and all(.[]; type == "string") then . else false end' <<<"$CIB_JOB_ENV") \
+      || fail "the job environment must be a JSON object of strings"
+  fi
   if [ -n "${CIB_FORGE_CONNECT:-}" ]; then
     options="--add-host=$(forge_host):$FORGE_STAND_IN"
   fi
@@ -94,6 +99,7 @@ runner:
   capacity: 1
   timeout: ${CIB_JOB_TIMEOUT_MINUTES}m
   shutdown_timeout: 30s
+  envs: $envs
 cache:
   enabled: false
 container:
