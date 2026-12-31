@@ -1,0 +1,79 @@
+# GitHub workers (experimental)
+
+`apply` can launch one `actions/runner` job for each queued GitHub job. No part of this path has run
+against a real repository or AWS account: treat it as untested until your own live test passes.
+
+## Configuration
+
+A `[github]` table replaces `[forgejo]`:
+
+```toml
+[github]
+repository = "example/repo"
+token_file = "github-queue.token"           # read-only: Actions read
+runner_token_file = "github-runner.token"   # fine-grained: Administration read and write
+qualification = "fixtures-only"             # "live-verified" only after the live test below
+```
+
+`token_env` and `runner_token_env` name environment variables instead of files. The two tokens must
+differ. The shipped systemd units mount `forgejo.token`; mount your token files in its place.
+`apply` refuses while `qualification` is `fixtures-only`; `plan` does not need it.
+
+## AWS
+
+Copy these examples from `deploy/iam/` and replace the account, Region and ids:
+
+| File | Attach to |
+|---|---|
+| `scaling-policy.json` | the controller, as for Forgejo |
+| `github-controller-policy.json` | the controller, in addition |
+| `github-worker-policy.json` | the worker role that the launch template names |
+| `github-parameter-cleanup-policy.json` | only whoever deletes old parameters |
+
+A worker reads a parameter only when its `ci-burst:instance-arn` tag is its own ARN. The worker role
+must have no other `ssm:GetParameter` grant; `AmazonSSMManagedInstanceCore` gives one for every
+parameter. The default `aws/ssm` key needs no KMS grant.
+
+## Worker image and launch template
+
+This step is manual. Build an image with `actions/runner` (pin a version and verify its checksum) in
+`/var/lib/actions-runner`, owned by an unprivileged `runner` account, with `awscli`, `curl`, `jq` and
+`iptables`. Publish a launch template version with that image, the worker role and
+`deploy/runner/bootstrap-github.sh` as user data.
+
+## What `apply` does
+
+Before a launch it lists the repository's runners with the runner token and builds the SSM client. A
+failure launches nothing (`github_runner_unready`). After AWS returns an instance it registers
+`ci-burst-<instance-id>` and stores the config once. If that fails (`github_runner_not_provisioned`),
+or the run is interrupted, or the ledger learns of the instance only from the inventory, the instance
+gets no config, is never given a second one and ends by itself. The next pass may launch another
+worker; the budget, the claim grace and the futile launch hold bound that.
+
+## Cleanup
+
+`[registration_cleanup]` with `ci-burst prune-registrations` deletes `ci-burst-i-...` runners that are
+offline and not busy one hour plus the margin after it first saw them. Its token needs Administration
+read and write and must differ from the queue token.
+
+Not automated: SSM parameters are never deleted. A used config is of no further use, but the
+parameters accumulate, and an advanced one costs money. List and delete old ones by hand:
+
+```sh
+aws ssm get-parameters-by-path --path /ci-burst/runner/jitconfig --query 'Parameters[].Name'
+aws ssm delete-parameter --name /ci-burst/runner/jitconfig/<instance-id>
+```
+
+The list needs `ssm:GetParametersByPath`, so use your own administrator login.
+
+## Live test before `live-verified`
+
+On a disposable repository, set `qualification = "live-verified"` for the test only and check that:
+
+1. the runner token creates, lists and deletes runners, and runner group 1 and your labels match jobs;
+2. the config fits in a parameter, and the worker reads its own and is refused another one;
+3. one queued job runs once, the worker terminates, and no runner stays registered;
+4. a worker without a config ends by itself;
+5. the prune dry run names only stale runners.
+
+If any check fails, set the value back to `fixtures-only`.

@@ -5,8 +5,8 @@ in-progress runs, then the jobs of each run.
 
 ## Goals / Non-Goals
 
-Goal: learn the demand that a worker would cover, without a launch. Non-goal: launch, registration,
-cleanup (`apply` refuses a `[github]` file), or a general forge interface (issue #407 owns that seam).
+Goal: learn the demand that a worker would cover, then cover it once an operator has qualified it. Non-goal:
+a general forge interface (issue #407 owns that seam).
 
 ## Decisions
 
@@ -14,7 +14,7 @@ cleanup (`apply` refuses a `[github]` file), or a general forge interface (issue
   partial count is not a safe count. One read costs at most 52 requests.
 - A job is demand when its status is `queued` and the worker has each of its labels, ignoring case.
 
-## Open decision: the worker credential
+## The worker credential
 
 A GitHub registration token expires after one hour, so one stored value does not work.
 
@@ -24,7 +24,20 @@ A GitHub registration token expires after one hour, so one stored value does not
 | A separate timer refreshes a registration token in the stored parameter | Closest to today | A job that reads it can register more runners for up to one hour |
 | The worker holds a token that can create runners | Simple | Job code could reach an administrator credential: rejected |
 
-Proposed: the first option. It needs the maintainer's decision before any launch code.
+Built: the first option.
+
+## Launch
+
+- The controller calls the runner step only for the instance that its own request returned, after the
+  ledger holds the instance id. No later pass sends that intent, so no schema change is needed for "once".
+- An instance from a failed or interrupted step, or one that only the inventory shows, gets no config and
+  ends itself. It is never terminated early and never given a second runner.
+- Before a launch or a resend, the controller reads the runner token, lists runners and builds the SSM
+  client. A failure sends nothing. It does not prove that `ssm:PutParameter` is allowed: a missing grant
+  costs one instance on each pass until the futile launch hold or the budget stops it.
+- The worker policy compares the parameter's `ci-burst:instance-arn` tag with `ec2:SourceInstanceARN`.
+- The script prints the `register` step when it has read the config, not when GitHub accepts the runner,
+  so the futile launch hold does not see a runner that GitHub rejects.
 
 ## Worker script
 
@@ -37,14 +50,14 @@ the Spot notice and the console markers.
   Job code can read both. The config is good for one runner.
 - The `one-job` marker reports the runner process. It never reports the job result.
 
-Not built. The script cannot run a job until each of these exists:
+Not built: a worker image with `actions/runner` in `/var/lib/actions-runner`, owned by the `runner`
+account (manual, `docs/github.md`), and deletion of used parameters.
 
-- a controller call of `ci_burst/github_jitconfig.py` after a launch. It needs a token with administrator
-  access to the repository, in its own setting, and handling of its refusals (no explain entry yet);
-- the IAM permissions: the controller may `ssm:PutParameter` under `/ci-burst/runner/jitconfig/*`, and the
-  worker reads only its own. A customer-managed KMS key would need KMS permissions too;
-- an image with `actions/runner` in `/var/lib/actions-runner`, owned by the `runner` account;
-- cleanup of the parameter and of runners that never took a job.
+## Stale runners
+
+`prune-registrations` uses the Forgejo clocks: a `ci-burst-i-...` runner that is offline and not busy
+one lifetime plus the margin after first sight is deleted after a second read. The name stands in for
+the Forgejo uuid. SSM parameters are not deleted.
 
 ## Storing the config
 
@@ -56,8 +69,13 @@ worker labels and writes the config once. It never replaces a parameter.
 - A failed store removes the registration. A failed removal refuses with the runner id.
 - A POST that gives no runner id can leave a registration. The refusal says `uncertain`.
 
-Not verified: the module against GitHub or SSM, the length of a real config, and group 1 and the worker
-labels on a real repository.
+## Only a live test can prove
+
+- the runner endpoints, their answers and the token permissions; group 1 and the labels;
+- the length of a real config, `PutParameter` with tags, and the worker's tag condition on both its own
+  and another parameter;
+- that one queued job runs once, and that GitHub removes or the prune finds what is left;
+- that a config is read inside the script's 24 reads.
 
 Not verified: the script with a real runner, a real instance or a real `/proc`. The claim line, the
 exit statuses and the effect of TERM on the listener come from no pinned runner version.

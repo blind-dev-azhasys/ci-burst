@@ -1,6 +1,6 @@
 #!/bin/bash
 # GitHub worker: one ephemeral actions/runner job from a just-in-time config.
-# Not yet deployable: no image, IAM or controller code for it exists.
+# Experimental, not tested live. The image is a manual step: docs/github.md.
 # bootstrap.sh is the Forgejo worker and stays independent of this file.
 set -euo pipefail
 umask 077

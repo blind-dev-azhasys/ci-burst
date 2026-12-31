@@ -342,6 +342,26 @@ class ImageBuildPolicyTests(unittest.TestCase):
         self.assertNotIn("iam:PassRole", [action for s in statements(policy) for action in actions(s)])
 
 
+class GitHubPolicyTests(unittest.TestCase):
+    PARAMETERS = "arn:aws:ssm:eu-central-1:123456789012:parameter/ci-burst/runner/jitconfig/*"
+
+    def test_each_policy_grants_only_its_calls_on_the_runner_configs(self):
+        for name, granted in (
+            ("github-controller-policy.json", {"ssm:PutParameter", "ssm:AddTagsToResource"}),
+            ("github-parameter-cleanup-policy.json", {"ssm:DeleteParameter"}),
+            ("github-worker-policy.json", {"ssm:GetParameter"}),
+        ):
+            with self.subTest(name):
+                (statement,) = statements(load(POLICY_DIR / name))
+                self.assertEqual((set(actions(statement)), resources(statement)), (granted, [self.PARAMETERS]))
+
+    def test_a_worker_reads_only_the_config_tagged_with_its_own_arn(self):
+        (statement,) = statements(load(POLICY_DIR / "github-worker-policy.json"))
+        self.assertEqual(statement["Condition"], {"StringEquals": {
+            "aws:ResourceTag/ci-burst:instance-arn": "${ec2:SourceInstanceARN}",
+        }})
+
+
 class ControllerHasNoIamClientTests(unittest.TestCase):
     def test_package_constructs_no_iam_client(self):
         sources = sorted(PACKAGE.rglob("*.py"))

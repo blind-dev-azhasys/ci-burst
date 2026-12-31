@@ -124,6 +124,7 @@ and an approval by a review bot or a maintainer. The agents follow
 - [Configuration](docs/configuration.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Contributing](CONTRIBUTING.md) and [security reports](SECURITY.md)
+- [GitHub workers](docs/github.md): experimental, not yet tested live.
 - [Changelog](CHANGELOG.md) and [releases](https://github.com/mikomiel/ci-burst/releases)
 
 License: [GPL-3.0-only](LICENSE). Copyright (C) 2026 ci-burst contributors.

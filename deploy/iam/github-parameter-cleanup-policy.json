@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DeleteRunnerConfigs",
+      "Effect": "Allow",
+      "Action": "ssm:DeleteParameter",
+      "Resource": "arn:aws:ssm:eu-central-1:123456789012:parameter/ci-burst/runner/jitconfig/*"
+    }
+  ]
+}

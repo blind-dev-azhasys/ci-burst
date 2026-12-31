@@ -26,13 +26,23 @@ The reader SHALL refuse, and SHALL NOT report an empty queue, when an answer is 
 - **WHEN** a list reports more records than it returns
 - **THEN** the read refuses
 
-### Requirement: A GitHub configuration never launches
+### Requirement: A GitHub configuration launches only when qualified
 
-`apply` SHALL refuse a configuration with a `[github]` table.
+`apply` SHALL refuse a `[github]` table unless `qualification` is `live-verified`, and SHALL use a runner
+token that is not the queue token.
 
-#### Scenario: Apply with GitHub
-- **WHEN** an operator runs `apply` with a `[github]` table
-- **THEN** it refuses with `GITHUB_APPLY_UNSUPPORTED` and launches nothing
+#### Scenario: Apply with fixtures only
+- **WHEN** an operator runs `apply` with a `[github]` table that is not qualified
+- **THEN** it refuses with `GITHUB_CONTRACT_UNQUALIFIED` and launches nothing
+
+### Requirement: An instance gets at most one runner
+
+The controller SHALL register a runner only for an instance that its own launch request returned, at most
+once, and SHALL NOT register one again after a failure.
+
+#### Scenario: The config step fails
+- **WHEN** the instance is launched and its config cannot be stored
+- **THEN** the pass reports a failed launch and no later pass registers a runner for that instance
 
 ### Requirement: A runner config is stored for one worker or not at all
 
