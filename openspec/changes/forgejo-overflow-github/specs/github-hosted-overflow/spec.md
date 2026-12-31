@@ -38,3 +38,20 @@ another job when that one no longer waits.
 
 - **WHEN** the handle is no longer waiting
 - **THEN** the worker ends successfully without running a job
+
+### Requirement: Failures pause dispatch
+The controller SHALL pause further dispatches for a growing, bounded time after GitHub refuses a dispatch, after a
+run that GitHub does not start, and after three runs of one pool in a row end while their job still waits. A failure
+to read one run SHALL NOT stop the pass or the cancellation of other runs.
+
+#### Scenario: GitHub refuses dispatches
+- **WHEN** every dispatch fails
+- **THEN** the controller creates fewer attempts over time, and releases each reservation after a day without a run
+
+### Requirement: A host pool is an explicit choice
+The controller SHALL refuse a pool that runs job steps on the runner itself unless the pool states that such a job
+can read the registration token.
+
+#### Scenario: A host pool without the statement
+- **WHEN** a pool has `image = "host"` and no `expose_registration_token = true`
+- **THEN** the configuration is refused

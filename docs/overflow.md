@@ -60,37 +60,59 @@ ci-burst overflow apply --config overflow.toml    # every minute, from a timer o
 ci-burst overflow prune --config overflow.toml --apply   # hourly
 ```
 
+`deploy/overflow/ci-burst-overflow*.service` and `.timer` run these in the controller image with podman.
+
 Use one configuration, state database and registration secret for each repository. Run one `apply` at a time for a
 database; a second one refuses with `STATE_LOCKED`. Keep the database on persistent storage: it is the only record
 of the minutes already used.
 
 ## What one pass does
 
-1. Checks that the mirror is private, and reconciles earlier runs. A finished run is charged its billed minutes.
+1. Reconciles earlier runs. A finished run is charged its billed minutes. A run that cannot be read is reported
+   under `unsettled` and keeps its slot; it does not stop the others.
 2. Reads the queue. An unreadable queue or run list starts nothing.
 3. Cancels a run that GitHub has not started when its job no longer waits, or after
    `limits.start_timeout_seconds` (default 600).
-4. Dispatches, oldest job first, within `max_running`, each pool's `max_running` and the month's budget. A
-   dispatch reserves the whole run limit until the run ends.
+4. Checks that the mirror is private (not public or internal), then dispatches, oldest job first, within
+   `max_running`, each pool's `max_running`, `max_dispatches_per_pass` (default 8, for GitHub's limit on creating
+   runs) and the month's budget. A dispatch reserves the whole run limit until the run ends.
 
-A job gets at most `limits.max_dispatches_per_job` workers (default 2). A dispatch whose outcome is unknown is not
-repeated until ten minutes show that no run exists, and keeps its reservation. If another runner takes the job
-first, the worker ends without running anything.
+A job gets at most `limits.max_dispatches_per_job` workers (default 2); a run that never got a machine does not
+count, up to three times that number of dispatches. If another runner takes the job first, the worker ends without
+running anything.
+
+## When something fails
+
+| Situation | What happens |
+| --- | --- |
+| Dispatch outcome unknown | Not repeated until ten minutes show that no run exists (`lost`). After a day the reservation is released |
+| GitHub refuses or cannot be reached | All dispatches pause, from one minute, doubling to 30 |
+| GitHub rejects a pool's inputs (422) | Only that pool pauses |
+| GitHub starts no runner in time | The run is cancelled and the pool pauses for `start_timeout_seconds` |
+| Three runs of a pool in a row end with their job still waiting | The pool pauses and then probes with one run |
 
 ## Watch and stop
 
 ```sh
-ci-burst overflow status --config overflow.toml --metrics-file /var/lib/node_exporter/overflow.prom
+ci-burst overflow apply  --config overflow.toml --metrics-file /var/lib/node_exporter/overflow.prom
+ci-burst overflow status --config overflow.toml
 ci-burst overflow stop   --config overflow.toml          # dry run
 ci-burst overflow stop   --config overflow.toml --apply  # cancel every open run
 ```
 
-Stop the timer before `stop --apply`. Disabling the workflow on the mirror also stops all new workers.
+Alert on `ci_burst_overflow_pass_refused`, `ci_burst_overflow_paused`, `ci_burst_overflow_lost_runs`, a budget close
+to used, and a `ci_burst_overflow_written_timestamp_seconds` that stops moving.
+
+Stop the timer before `stop --apply`. A run dispatched seconds ago has no known id yet; run `stop` again.
+Disabling the workflow on the mirror also stops all new workers.
 
 ## Security
 
-- A job container gets no Docker socket and no privilege. A `host` pool gives job steps the whole disposable VM,
-  including the runner's one-job credential.
+- A job container gets no Docker socket and no privilege.
+- A `host` pool gives job steps the whole disposable VM, where they have root. Assume such a job can read the
+  **registration token** from the machine and register its own runner for that repository. A pool with
+  `image = "host"` therefore needs `expose_registration_token = true`; use it only where every author of a job is
+  already trusted with the repository's secrets.
 - The registration token is a secret of the mirror: anyone who can change a workflow there can read it, and can
   register a runner for **that one repository**. Protect the mirrored branch and reset the token if in doubt.
 - The forge URL comes from a repository variable, not from the dispatch, so a dispatch cannot send the token
@@ -100,6 +122,9 @@ Stop the timer before `stop --apply`. Disabling the workflow on the mirror also 
 
 ## Limits
 
+- One deployment serves one repository, and each counts only its own minutes and runs. GitHub's concurrency, API
+  quota and spending are shared by the account: divide the budget between deployments and set a GitHub spending
+  limit. A run that someone re-runs by hand on GitHub is not counted.
 - Linux only, x64 or arm64. A GitHub-hosted job ends after six hours; a pool allows at most 350 minutes.
 - A standard private runner has 2 vCPU and 8 GB; heavier jobs need a larger-runner pool.
 - A job's `services` and artifact steps depend on what the GitHub VM can reach, as for any remote runner.

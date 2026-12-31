@@ -1,0 +1,22 @@
+# Docker or podman host unit: delete registrations of ended overflow workers (docs/overflow.md). The configuration names the token files
+# (0640 root:10001 on the host) and keeps its database in /var/lib/ci-burst-overflow, which 10001 owns.
+[Unit]
+Description=ci-burst delete registrations of ended overflow workers
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=300
+TimeoutStopSec=15
+KillMode=process
+ExecStart=/usr/bin/podman run --rm --replace --init --name ci-burst-overflow-prune \
+    --read-only \
+    --tmpfs /tmp:rw,nosuid,nodev,noexec,size=32m \
+    --volume /etc/ci-burst-overflow/overflow.toml:/etc/ci-burst-overflow/overflow.toml:ro \
+    --volume /etc/ci-burst-overflow/forgejo.token:/etc/ci-burst-overflow/forgejo.token:ro \
+    --volume /etc/ci-burst-overflow/github.token:/etc/ci-burst-overflow/github.token:ro \
+    --volume /etc/ci-burst-overflow/forgejo-registrations.token:/etc/ci-burst-overflow/forgejo-registrations.token:ro \
+    --volume /var/lib/ci-burst-overflow:/var/lib/ci-burst-overflow:rw \
+    localhost/ci-burst:latest overflow prune --config /etc/ci-burst-overflow/overflow.toml --apply
+ExecStopPost=-/usr/bin/podman rm --force --ignore --time 5 ci-burst-overflow-prune

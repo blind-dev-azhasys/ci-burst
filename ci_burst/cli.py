@@ -158,7 +158,7 @@ def _overflow(arguments):
         return getattr(overflow, arguments.action)(apply=arguments.apply)
     result = getattr(overflow, arguments.action)()
     if getattr(arguments, "metrics_file", None):
-        overflow.write_metrics(arguments.metrics_file)
+        overflow.write_metrics(arguments.metrics_file, result if arguments.action == "apply" else None)
     return result
 
 

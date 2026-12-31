@@ -37,6 +37,7 @@ name = "large"
 labels = ["docker", "large"]
 runs_on = "big-16"
 image = "host"
+expose_registration_token = true
 job_timeout_minutes = 110
 minute_cost = 7
 max_running = 1
@@ -99,7 +100,7 @@ class Actions:
         self.listed[key] = {"id": number, "display_title": f"ci-burst {key}", "status": status,
                             "conclusion": conclusion}
 
-    def runs(self, since):
+    def runs(self, since, until=None):
         if self.fail_runs:
             raise self.fail_runs
         return list(self.listed.values()), self.complete
@@ -236,7 +237,7 @@ class OverflowTest(unittest.TestCase):
         self.assertEqual(result["decision"], "launch_failed")
         self.assertEqual(len(result["refusals"]), 1, "one refusal ends the pass")
         self.assertEqual(result["budget"]["used_and_reserved_minutes"], 0)
-        self.assertEqual(overflow.ledger.attempts("handle-1"), 0)
+        self.assertEqual(overflow.ledger.attempts("handle-1"), (0, 0))
 
     def test_an_uncertain_dispatch_is_not_sent_twice_and_is_settled_when_its_run_shows(self):
         self.queue.jobs = [job(1)]
@@ -361,6 +362,104 @@ class OverflowTest(unittest.TestCase):
         self.assertEqual(overflow.prune(apply=True, client=Client())["deleted"], [1])
         self.assertEqual(deleted, [1])
 
+    def test_one_unreadable_run_does_not_stop_the_pass_or_the_off_switch(self):
+        self.queue.jobs = [job(1), job(2)]
+        overflow = self.overflow()
+        overflow.apply()
+        overflow.apply()
+        self.actions.add("key1", "completed", "success")
+
+        def unreadable(run_id):
+            raise ObservationRefusal("GITHUB_UNEXPECTED_SHAPE", "job times")
+
+        self.actions.minutes = unreadable
+        self.queue.jobs = [job(3)]
+        result = overflow.apply()
+        self.assertEqual(result["decision"], "launched")
+        self.assertEqual([entry["key"] for entry in result["unsettled"]], ["key1"])
+        self.actions.fail_runs = ObservationRefusal("GITHUB_UNAVAILABLE")
+        stopped = overflow.stop(apply=True)
+        self.assertEqual(stopped["decision"], "cleanup_failed")
+        self.assertEqual(len(stopped["cancelled"]), 2)  # key3 has no run id yet
+
+    def test_a_dispatch_outage_backs_off_and_its_reservations_are_released(self):
+        self.queue.jobs = [job(number) for number in range(1, 40)]
+        self.actions.fail_dispatch = ProviderRefusal("GITHUB_UNEXPECTED_STATUS", "HTTP 502", uncertain=True)
+        overflow = self.overflow(max_running=40)
+        for _ in range(120):
+            overflow.apply()
+            self.now += 60
+        self.assertLess(self.keys, 12)
+        self.now += 86_400
+        overflow.apply()
+        self.now += 86_400
+        self.actions.fail_dispatch = None
+        self.queue.jobs = []
+        overflow.apply()  # lost
+        overflow.apply()  # void
+        self.assertEqual(overflow.ledger.used("2027-03"), 0)
+
+    def test_unmatched_dispatches_are_released_when_the_full_listing_is_too_long(self):
+        self.queue.jobs = [job(1)]
+        self.actions.fail_dispatch = ProviderRefusal("GITHUB_UNAVAILABLE", "TimeoutError", uncertain=True)
+        overflow = self.overflow()
+        overflow.apply()
+        self.actions.runs = lambda since, until=None: ([], until is not None)
+        self.queue.jobs = []
+        self.now += LOST_AFTER_SECONDS
+        overflow.apply()
+        self.assertEqual(overflow.status()["open_runs"], [])
+
+    def test_a_pool_whose_inputs_are_refused_does_not_block_the_others(self):
+        self.queue.jobs = [job(1), job(2, "large")]
+        calls = []
+        accept = self.actions.dispatch
+
+        def dispatch(inputs):
+            calls.append(inputs["runs_on"])
+            if inputs["runs_on"] == "ubuntu-latest":
+                raise ProviderRefusal("GITHUB_UNEXPECTED_STATUS", "HTTP 422")
+            accept(inputs)
+
+        self.actions.dispatch = dispatch
+        self.overflow().apply()
+        self.assertEqual(calls, ["ubuntu-latest", "big-16"])
+
+    def test_runs_that_never_start_do_not_use_up_a_job_and_pause_the_pool(self):
+        self.queue.jobs = [job(1)]
+        overflow = self.overflow()
+        overflow.apply()
+        self.now += 600
+        overflow.apply()
+        self.actions.add("key1", "completed", "cancelled")
+        self.actions.billed = 0
+        self.assertEqual(overflow.apply()["held"], {"pool_paused_after_failures": 1})
+        self.now += 600
+        self.assertEqual(overflow.apply()["decision"], "launched")
+
+    def test_runs_that_leave_their_job_waiting_pause_the_pool(self):
+        self.queue.jobs = [job(number) for number in (1, 2, 3)]
+        overflow = self.overflow()
+        overflow.apply()
+        for key in ("key1", "key2", "key3"):
+            self.actions.add(key, "completed", "failure")
+        self.assertEqual(overflow.apply()["held"], {"pool_paused_after_failures": 3})
+        path = Path(self.directory) / "overflow.prom"
+        overflow.write_metrics(path, {"decision": "idle", "held": {"x": 2}})
+        self.assertIn('brake="pool:standard"} 1', path.read_text())
+        self.assertIn('reason="x"} 2', path.read_text())
+
+    def test_one_pass_creates_a_bounded_number_of_runs(self):
+        self.queue.jobs = [job(number) for number in range(1, 30)]
+        result = self.overflow(max_running=30).apply()
+        self.assertEqual(len(result["dispatched"]), 8)
+        self.assertEqual(result["held"], {"dispatch_rate_limit": 21})
+
+    def test_an_idle_pass_calls_github_not_at_all(self):
+        self.actions.private_refusal = ObservationRefusal("GITHUB_UNAVAILABLE")
+        self.actions.fail_runs = ObservationRefusal("GITHUB_UNAVAILABLE")
+        self.assertEqual(self.overflow().apply()["decision"], "idle")
+
     def test_one_pass_at_a_time(self):
         overflow = self.overflow()
         with _single_writer(overflow.config.database):
@@ -387,6 +486,7 @@ class ConfigTest(unittest.TestCase):
         self.assertIn("unknown", self.refused("[limits]", "[limits]\nmax_runing = 1").lower())
         self.assertIn("env", self.refused('image = "host"', 'image = "host"\nenv = { "A B" = "x" }'))
         self.assertIn("image", self.refused('image = "host"', 'image = "a b"'))
+        self.assertIn("token", self.refused("expose_registration_token = true\n", ""))
 
     def test_the_shipped_example_loads(self):
         example = Path(__file__).resolve().parents[1] / "deploy" / "overflow" / "overflow.example.toml"
@@ -444,9 +544,10 @@ class GitHubActionsTest(unittest.TestCase):
         self.assertEqual(client.minutes(1), 3)
 
     def test_a_public_mirror_is_refused(self):
-        client, _ = self.actions({"private": False})
-        with self.assertRaises(ObservationRefusal):
-            client.require_private_repository()
+        for answer in ({"private": False}, {"private": True, "visibility": "internal"}):
+            client, _ = self.actions(answer)
+            with self.assertRaises(ObservationRefusal):
+                client.require_private_repository()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run ci-burst: delete registrations of ended overflow workers
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Unit=ci-burst-overflow-prune.service
+
+[Install]
+WantedBy=timers.target

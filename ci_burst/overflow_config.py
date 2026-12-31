@@ -101,6 +101,8 @@ class Limits:
     monthly_minutes: int
     start_timeout_seconds: int
     max_dispatches_per_job: int
+    #: GitHub limits how fast runs may be created; one pass a minute with 8 stays below 500 an hour.
+    max_dispatches_per_pass: int = 8
 
 
 @dataclass(frozen=True)
@@ -196,7 +198,7 @@ def _limits(value):
         value,
         "limits",
         ("max_running", "min_queue_wait_seconds", "monthly_minutes", "start_timeout_seconds",
-         "max_dispatches_per_job"),
+         "max_dispatches_per_job", "max_dispatches_per_pass"),
     )
 
     def optional(key, default, minimum, maximum):
@@ -209,6 +211,7 @@ def _limits(value):
         monthly_minutes=_integer(table, "monthly_minutes", "limits", minimum=1, maximum=100_000_000),
         start_timeout_seconds=optional("start_timeout_seconds", 600, 60, 86_400),
         max_dispatches_per_job=optional("max_dispatches_per_job", 2, 1, 10),
+        max_dispatches_per_pass=optional("max_dispatches_per_pass", 8, 1, 60),
     )
 
 
@@ -219,7 +222,8 @@ def _pools(value, limits):
     for index, raw in enumerate(value):
         where = f"pool[{index}]"
         table = _table(
-            raw, where, ("name", "labels", "runs_on", "image", "job_timeout_minutes", "minute_cost", "max_running", "jobs", "env")
+            raw, where, ("name", "labels", "runs_on", "image", "job_timeout_minutes", "minute_cost", "max_running", "jobs", "env",
+                         "expose_registration_token")
         )
         labels = table.get("labels")
         if (
@@ -239,6 +243,10 @@ def _pools(value, limits):
             _ENV.fullmatch(k) and isinstance(v, str) and len(v) <= 500 for k, v in env.items()
         ):
             _fail(f"{where}.env", "must be a table of environment variables with string values; never a secret")
+        expose = table.get("expose_registration_token", False)
+        if type(expose) is not bool or (table.get("image") == "host") != expose:
+            _fail(f"{where}.expose_registration_token",
+                  "must be true exactly when image is \"host\": a host job can read the registration token")
         cost = table.get("minute_cost", 1)
         if type(cost) not in (int, float) or not 0.1 <= cost <= 1000:
             _fail(f"{where}.minute_cost", "must be a number from 0.1 to 1000")

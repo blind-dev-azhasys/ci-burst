@@ -23,19 +23,19 @@ require() {
   [[ "${CIB_HANDLE:-}" =~ ^[A-Za-z0-9-]{1,64}$ ]] || fail "unexpected handle"
   [[ "${CIB_LABELS:-}" =~ ^[A-Za-z0-9._:/@,-]{1,2000}$ ]] || fail "unexpected labels"
   [[ "${CIB_JOB_TIMEOUT_MINUTES:-}" =~ ^[1-9][0-9]{0,2}$ ]] || fail "unexpected timeout"
-  [[ "${CIB_FORGE_URL:-}" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?/?$ ]] \
+  [[ "${CIB_FORGE_URL:-}" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._-]+)*/?$ ]] \
     || fail "set the repository variable CI_BURST_FORGE_URL to the forge's base URL"
 }
 
 forge_host() {
   local rest=${CIB_FORGE_URL#*://}
-  rest=${rest%/}
+  rest=${rest%%/*}
   echo "${rest%%:*}"
 }
 
 forge_port() {
   local rest=${CIB_FORGE_URL#*://}
-  rest=${rest%/}
+  rest=${rest%%/*}
   if [[ "$rest" == *:* ]]; then
     echo "${rest##*:}"
   elif [[ "$CIB_FORGE_URL" == https://* ]]; then

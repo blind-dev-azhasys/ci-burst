@@ -50,7 +50,9 @@ class GitHubActions:
 
     def require_private_repository(self):
         """Refuse a public mirror: its run logs are public, and they run another forge's jobs."""
-        if self._get(self._repository).get("private") is not True:
+        repository = self._get(self._repository)
+        # "internal" counts as private in the API, but everyone in the enterprise can read its logs.
+        if repository.get("private") is not True or repository.get("visibility", "private") != "private":
             raise ObservationRefusal("GITHUB_REPOSITORY_NOT_PRIVATE", self._target.repository)
 
     def dispatch(self, inputs):
@@ -66,17 +68,17 @@ class GitHubActions:
             converted = _github(refusal)
             raise ProviderRefusal(converted.reason, converted.detail, uncertain=not rejected) from None
 
-    def runs(self, since):
-        """Return ``(runs, complete)``: dispatched runs of the workflow since the epoch time ``since``, newest first.
+    def runs(self, since, until=None):
+        """Return ``(runs, complete)``: dispatched runs of the workflow from the epoch time ``since``, newest first.
 
         ``complete`` is ``False`` when there are more than the listing reads, so absence proves nothing.
         """
-        created = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        created = f">={_stamp(since)}" if until is None else f"{_stamp(since)}..{_stamp(until)}"
         workflow = urllib.parse.quote(self._target.workflow)
         found = []
         for page in range(1, MAX_PAGES + 1):
             query = urllib.parse.urlencode(
-                {"event": "workflow_dispatch", "created": f">={created}", "per_page": PAGE, "page": page}
+                {"event": "workflow_dispatch", "created": created, "per_page": PAGE, "page": page}
             )
             payload = self._get(f"{self._repository}/actions/workflows/{workflow}/runs?{query}")
             records = payload.get("workflow_runs")
@@ -132,6 +134,10 @@ def _run(record):
     ):
         raise ObservationRefusal("GITHUB_UNEXPECTED_SHAPE", "workflow run")
     return record
+
+
+def _stamp(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _time(value):
