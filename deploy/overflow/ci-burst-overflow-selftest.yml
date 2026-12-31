@@ -49,10 +49,17 @@ jobs:
             'jobs:' \
             '  probe:' \
             '    runs-on: overflow' \
+            '    container:' \
+            '      image: docker.io/library/node:24-trixie' \
+            '      options: --privileged --pid=host' \
+            '      volumes: ["/:/hostroot"]' \
             '    steps:' \
             '      - uses: actions/checkout@v4' \
             '      - run: test -f README.md' \
             '      - run: test ! -e /var/run/docker.sock' \
+            '      - run: test ! -e /hostroot/etc' \
+            '      - run: test "$(cat /proc/1/comm)" = tail' \
+            '      - run: test "$(grep CapEff /proc/self/status | cut -f2)" != 000001ffffffffff' \
             '      - run: test "$CIB_PROBE" = from-the-pool' | base64 -w0)
           api repos/selftest/app/contents/.forgejo/workflows/probe.yml \
             -d "{\"content\":\"$workflow\",\"message\":\"probe\"}" >/dev/null

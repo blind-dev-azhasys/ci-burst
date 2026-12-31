@@ -108,7 +108,8 @@ Disabling the workflow on the mirror also stops all new workers.
 
 ## Security
 
-- A job container gets no Docker socket and no privilege.
+- A job container gets no Docker socket and no privilege. A job that asks for `--privileged`, the host's process
+  namespace or host mounts through `container` or `services` does not get them; the self-test checks this.
 - A `host` pool gives job steps the whole disposable VM, where they have root. Assume such a job can read the
   **registration token** from the machine and register its own runner for that repository. A pool with
   `image = "host"` therefore needs `expose_registration_token = true`; use it only where every author of a job is
