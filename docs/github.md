@@ -19,6 +19,22 @@ qualification = "fixtures-only"             # "live-verified" only after the liv
 differ. The shipped systemd units mount `forgejo.token`; mount your token files in its place.
 `apply` refuses while `qualification` is `fixtures-only`; `plan` does not need it.
 
+## Jobs of different sizes
+
+A deployment counts only the jobs whose labels its workers all have, so run one deployment for each
+machine size. Give each its own `deployment` name, label, `state.database` and `aws.instance_types`,
+and have the job name the label in `runs-on`:
+
+| `deployment` | `worker.labels` | `aws.instance_types` | `runs-on` |
+|---|---|---|---|
+| `ci-small` | `["burst-small"]` | `["m7g.large"]` | `burst-small` |
+| `ci-medium` | `["burst-medium"]` | `["m7g.2xlarge"]` | `burst-medium` |
+| `ci-large` | `["burst-large"]` | `["m7g.8xlarge"]` | `burst-large` |
+
+The types are arm64, as the image is. Each deployment has its own `budget` and
+`controller.max_instances` (more than 1 runs that many workers at once), so the spend bound is their sum,
+and all of them share the account's Spot vCPU quota. A job with no matching label starts no worker.
+
 ## AWS
 
 Copy these examples from `deploy/iam/` and replace the account, Region and ids:

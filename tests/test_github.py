@@ -75,6 +75,16 @@ class GitHubObserverTests(unittest.TestCase):
         self.assertEqual((result.seen, result.blocked, result.assigned, result.incompatible, result.running),
                          (7, 1, 2, 2, 1))
 
+    def test_one_deployment_per_size_counts_only_its_own_jobs(self):
+        transport = FakeTransport(queued=[1], jobs={1: [
+            job(10, labels=["burst-small"]), job(11, labels=["burst-large"]), job(12, labels=["Burst-Large"]),
+        ]})
+        for label, expected in (("burst-small", [10]), ("burst-large", [11, 12])):
+            with self.subTest(label=label):
+                result = GitHubObserver("example/repo", (label,), "synthetic_token", transport).observe()
+                self.assertEqual([attempt.job_id for attempt in result.attempts], expected)
+                self.assertEqual(result.incompatible, 3 - len(expected))
+
     def test_a_run_in_both_lists_is_read_once(self):
         transport = FakeTransport(queued=[1], in_progress=[1], jobs={1: [job(10)]})
         self.assertEqual(observe(transport).demand, 1)
