@@ -6,7 +6,8 @@
 
 - [x] 2.1 Configuration and `plan`; `apply` refuses
 - [x] 2.2a Worker bootstrap script and tests with stubs
-- [ ] 2.2b Controller creates the just-in-time config for each worker
+- [x] 2.2b Module that registers one just-in-time runner and stores its config, tests with fakes
+- [ ] 2.2b2 Controller calls it after a launch, with its own write token from the configuration
 - [ ] 2.2c IAM for the parameter
 - [ ] 2.2d Worker image with `actions/runner`
 - [ ] 2.3 Registration cleanup

@@ -139,7 +139,7 @@ class Registration:
 
 
 class UrllibTransport:
-    """Bounded HTTPS GET and DELETE with redirects refused.
+    """Bounded HTTPS GET, POST and DELETE with redirects refused.
 
     Redirects are refused outright: the request carries an Authorization
     header, and following a cross-origin redirect would disclose it. TLS
@@ -181,8 +181,12 @@ class UrllibTransport:
         """Send one DELETE; only a 204 succeeds. The refusals are ``get``'s, so a 404 is the caller's to judge."""
         self._exchange("DELETE", url, headers, 204)
 
-    def _exchange(self, method, url, headers, accepted):
-        request = _request(urllib.request.Request, url, headers=headers, method=method)
+    def post(self, url, headers, data):
+        """Send one POST and return the body of a 201 response. The refusals are ``get``'s."""
+        return self._exchange("POST", url, headers, 201, data)
+
+    def _exchange(self, method, url, headers, accepted, data=None):
+        request = _request(urllib.request.Request, url, headers=headers, method=method, data=data)
         try:
             with self._open(request) as response:
                 status = response.status

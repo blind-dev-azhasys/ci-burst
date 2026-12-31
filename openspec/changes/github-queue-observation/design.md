@@ -39,11 +39,25 @@ the Spot notice and the console markers.
 
 Not built. The script cannot run a job until each of these exists:
 
-- the controller code that creates the just-in-time config and stores it for one instance;
-- the IAM permissions: the controller writes the parameter and the worker reads only its own. A config
-  can be longer than 4096 characters, which needs an advanced parameter;
+- a controller call of `ci_burst/github_jitconfig.py` after a launch. It needs a token with administrator
+  access to the repository, in its own setting, and handling of its refusals (no explain entry yet);
+- the IAM permissions: the controller may `ssm:PutParameter` under `/ci-burst/runner/jitconfig/*`, and the
+  worker reads only its own. A customer-managed KMS key would need KMS permissions too;
 - an image with `actions/runner` in `/var/lib/actions-runner`, owned by the `runner` account;
 - cleanup of the parameter and of runners that never took a job.
+
+## Storing the config
+
+`ci_burst/github_jitconfig.py` registers the runner `ci-burst-<instance-id>` in runner group 1 with the
+worker labels and writes the config once. It never replaces a parameter.
+
+- A standard parameter holds 4096 characters. A longer config is an advanced parameter, up to 8192
+  characters, which AWS charges for. A longer one refuses.
+- A failed store removes the registration. A failed removal refuses with the runner id.
+- A POST that gives no runner id can leave a registration. The refusal says `uncertain`.
+
+Not verified: the module against GitHub or SSM, the length of a real config, and group 1 and the worker
+labels on a real repository.
 
 Not verified: the script with a real runner, a real instance or a real `/proc`. The claim line, the
 exit statuses and the effect of TERM on the listener come from no pinned runner version.

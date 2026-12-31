@@ -33,3 +33,12 @@ The reader SHALL refuse, and SHALL NOT report an empty queue, when an answer is 
 #### Scenario: Apply with GitHub
 - **WHEN** an operator runs `apply` with a `[github]` table
 - **THEN** it refuses with `GITHUB_APPLY_UNSUPPORTED` and launches nothing
+
+### Requirement: A runner config is stored for one worker or not at all
+
+The controller side SHALL store a just-in-time config only as a SecureString of its own instance, SHALL
+refuse an unexpected answer, and SHALL NOT put the config or the token in a refusal.
+
+#### Scenario: The store fails
+- **WHEN** the runner is registered and the parameter cannot be written
+- **THEN** the registration is removed and the step refuses
