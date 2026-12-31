@@ -104,13 +104,19 @@ class ForgejoConfig:
 
 @dataclass(frozen=True)
 class GitHubConfig:
-    """The experimental GitHub queue: ``plan`` reads it, and ``apply`` refuses (no GitHub worker exists)."""
+    """The experimental GitHub queue. ``apply`` refuses unless ``qualification`` is ``live-verified``.
+
+    ``runner_token_*`` names the token that can create runners. It is never the queue token.
+    """
 
     repository: str
     token_env: str | None
     token_file: Path | None
     timeout_seconds: int
     max_response_bytes: int
+    qualification: str = "fixtures-only"
+    runner_token_env: str | None = None
+    runner_token_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -251,7 +257,12 @@ class Config:
     def require_live_contract(self):
         """Refuse live admission until the operator declares live evidence."""
         if self.github is not None:
-            raise ConfigRefusal("GITHUB_APPLY_UNSUPPORTED", "no GitHub worker exists yet; only plan reads [github]")
+            if self.github.qualification != "live-verified":
+                raise ConfigRefusal(
+                    "GITHUB_CONTRACT_UNQUALIFIED",
+                    "github.qualification is fixtures-only; live provisioning needs an operator-run live test",
+                )
+            return
         if self.forgejo.qualification != "live-verified":
             raise ConfigRefusal(
                 "FORGEJO_CONTRACT_UNQUALIFIED",
@@ -474,19 +485,18 @@ def _same_token_file(first, second):
         return False
 
 
-def _registration_cleanup(raw, forgejo, ledger, config_path):
+def _registration_cleanup(raw, forge, ledger, config_path):
     """Return the validated prune configuration, or ``None`` when its table is absent."""
     if "registration_cleanup" not in raw:
         return None
     where = "registration_cleanup"
-    if forgejo is None:
-        _fail(where, "prunes Forgejo registrations only")
+    name = "github" if isinstance(forge, GitHubConfig) else "forgejo"
     table = _table(raw[where], where, ("token_env", "token_file", "cap", "margin_seconds"))
     token_env, token_file = _token_source(table, where, config_path)
-    if token_env is not None and token_env == forgejo.token_env:
-        _fail(f"{where}.token_env", "must differ from forgejo.token_env: the prune never uses the queue token")
-    if token_file is not None and forgejo.token_file is not None and _same_token_file(token_file, forgejo.token_file):
-        _fail(f"{where}.token_file", "must differ from forgejo.token_file: the prune never uses the queue token file")
+    if token_env is not None and token_env == forge.token_env:
+        _fail(f"{where}.token_env", f"must differ from {name}.token_env: the prune never uses the queue token")
+    if token_file is not None and forge.token_file is not None and _same_token_file(token_file, forge.token_file):
+        _fail(f"{where}.token_file", f"must differ from {name}.token_file: the prune never uses the queue token file")
     cap = _integer(table, "cap", where, minimum=1, maximum=100, required=False)
     # The worker lifetime only schedules the start of the shutdown, so the margin must cover the shutdown.
     margin_seconds = _integer(table, "margin_seconds", where, minimum=300, maximum=3600, required=False)
@@ -504,12 +514,58 @@ def _registration_cleanup(raw, forgejo, ledger, config_path):
 
 
 def _github(value, config_path):
-    table = _table(value, "github", ("repository", "token_env", "token_file", "timeout_seconds", "max_response_bytes"))
+    table = _table(
+        value,
+        "github",
+        (
+            "repository",
+            "token_env",
+            "token_file",
+            "qualification",
+            "runner_token_env",
+            "runner_token_file",
+            "timeout_seconds",
+            "max_response_bytes",
+        ),
+    )
     repository = _string(table, "repository", "github", pattern=_REPOSITORY, pattern_name="owner/name")
     token_env, token_file = _token_source(table, "github", config_path)
     timeout = _integer(table, "timeout_seconds", "github", minimum=1, maximum=60, required=False)
     limit = _integer(table, "max_response_bytes", "github", minimum=1024, maximum=64_000_000, required=False)
-    return GitHubConfig(repository, token_env, token_file, timeout or 10, limit or 8_000_000)
+    qualification = table.get("qualification", "fixtures-only")
+    if qualification not in QUALIFICATIONS:
+        _fail("github.qualification", "must be one of: " + ", ".join(QUALIFICATIONS))
+    runner_env, runner_file = _runner_token_source(table, config_path, token_env, token_file)
+    if qualification == "live-verified" and runner_env is None and runner_file is None:
+        _fail("github.runner_token_env or github.runner_token_file", "is required when live-verified")
+    return GitHubConfig(
+        repository,
+        token_env,
+        token_file,
+        timeout or 10,
+        limit or 8_000_000,
+        qualification,
+        runner_env,
+        runner_file,
+    )
+
+
+def _runner_token_source(table, config_path, queue_env, queue_file):
+    """Return the source of the token that creates runners, or two ``None``; never the queue token's source."""
+    keys = {name: table["runner_" + name] for name in ("token_env", "token_file") if "runner_" + name in table}
+    if not keys:
+        return None, None
+    if len(keys) > 1:
+        _fail("github.runner_token_file", "must not be set together with github.runner_token_env")
+    if "token_env" in keys:
+        env = _string(table, "runner_token_env", "github", pattern=_ENV_NAME, pattern_name="ENV_NAME")
+        if env == queue_env:
+            _fail("github.runner_token_env", "must differ from github.token_env: runners never use the queue token")
+        return env, None
+    path = Path(os.path.abspath(config_path.parent / _string(table, "runner_token_file", "github")))
+    if queue_file is not None and _same_token_file(path, queue_file):
+        _fail("github.runner_token_file", "must differ from github.token_file: runners never use the queue token file")
+    return None, path
 
 
 def load(path):
@@ -706,5 +762,5 @@ def load(path):
         aws=aws,
         budget=budget,
         state=state,
-        registration_cleanup=_registration_cleanup(raw, forgejo, database, config_path),
+        registration_cleanup=_registration_cleanup(raw, forgejo or github, database, config_path),
     )

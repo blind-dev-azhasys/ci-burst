@@ -65,7 +65,7 @@ class ProvisionTests(unittest.TestCase):
 
     def provision(self, transport, ssm, instance=INSTANCE):
         runners = GitHubRunners("example/repo", TOKEN, transport)
-        return provision_runner(instance, LABELS, runners, SsmJitConfigStore(self.config, ssm))
+        return provision_runner(instance, LABELS, runners, SsmJitConfigStore(self.config, "123456789012", ssm))
 
     def refusal(self, transport, ssm, **kwargs):
         with self.assertRaises(Refusal) as caught:
@@ -81,7 +81,9 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(transport.posts, [(f"{API}/repos/example/repo/actions/runners/generate-jitconfig",
                                             {"name": NAME, "runner_group_id": 1, "labels": LABELS})])
         self.assertEqual(ssm.puts, [{"Name": f"/ci-burst/runner/jitconfig/{INSTANCE}", "Value": SECRET,
-                                     "Type": "SecureString", "Tier": "Standard", "Overwrite": False}])
+                                     "Type": "SecureString", "Tier": "Standard", "Overwrite": False,
+                                     "Tags": [{"Key": "ci-burst:instance-arn", "Value":
+                                               f"arn:aws:ec2:eu-central-1:123456789012:instance/{INSTANCE}"}]}])
         self.assertEqual(transport.deletes, [])
 
     def test_the_tier_follows_the_length(self):

@@ -1436,6 +1436,11 @@ def _config_snapshot(config):
             del rest[forge]
         elif rest[forge]["token_file"] is None:
             del rest[forge]["token_file"]
+    # A GitHub file that does not use the keys of ``apply`` keeps its digest.
+    github = rest.get("github", {})
+    for key, unset in (("qualification", "fixtures-only"), ("runner_token_env", None), ("runner_token_file", None)):
+        if key in github and github[key] == unset:
+            del github[key]
     if rest["registration_cleanup"] is not None and rest["registration_cleanup"]["token_file"] is None:
         del rest["registration_cleanup"]["token_file"]
     for zone in rest["aws"]["zones"]:

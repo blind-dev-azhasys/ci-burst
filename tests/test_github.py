@@ -5,13 +5,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from support import Clock, FakeAws, quote, write_config
+from support import Clock, FakeAws, instance, quote, write_config
 
 from ci_burst.config import load
 from ci_burst.controller import Controller
-from ci_burst.errors import ConfigRefusal, ObservationRefusal
+from ci_burst.errors import ConfigRefusal, ObservationRefusal, ProviderRefusal
 from ci_burst.export import _config_snapshot
 from ci_burst.github import API, MAX_RUNS, ConfiguredGitHubObserver, GitHubObserver, main
+from ci_burst.github_jitconfig import GitHubRunners, RunnerProvisioner
+from ci_burst.ledger import Ledger
+from ci_burst.registration_prune import prune
 
 LABELS = ["self-hosted", "Linux", "burst"]
 
@@ -37,6 +40,18 @@ class FakeTransport:
             records = [{"id": run} for run in self.runs[url.split("status=")[1].split("&")[0]]]
         total = len(records) if self.total is None else self.total
         return json.dumps({"total_count": total, key: records}).encode()
+
+
+def github_config(directory, *, live=False, extra=""):
+    if live:
+        extra = 'qualification = "live-verified"\nrunner_token_env = "GHR"'
+    path = Path(write_config(directory))
+    text = path.read_text()
+    start = text.index("[forgejo]")
+    end = text.index("\n[", start + 1)
+    table = f'[github]\nrepository = "example/repo"\ntoken_env = "GH"\n{extra}\n'
+    path.write_text(text[:start] + table + text[end:])
+    return path
 
 
 def observe(transport):
@@ -95,13 +110,8 @@ class GitHubControllerTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        path = Path(write_config(directory.name))
-        text = path.read_text()
-        start = text.index("[forgejo]")
-        end = text.index("\n[", start + 1)
-        path.write_text(text[:start] + '[github]\nrepository = "example/repo"\ntoken_env = "GH"\n' + text[end:])
-        self.path = path
-        self.config = load(path)
+        self.path = github_config(directory.name)
+        self.config = load(self.path)
 
     def test_plan_counts_github_demand_and_launches_nothing(self):
         labels = list(self.config.worker.labels)
@@ -121,12 +131,205 @@ class GitHubControllerTests(unittest.TestCase):
     def test_apply_refuses(self):
         with self.assertRaises(ConfigRefusal) as caught:
             Controller(self.config, aws=FakeAws()).apply()
-        self.assertEqual(caught.exception.reason, "GITHUB_APPLY_UNSUPPORTED")
+        self.assertEqual(caught.exception.reason, "GITHUB_CONTRACT_UNQUALIFIED")
 
     def test_both_forges_are_refused(self):
         self.path.write_text(self.path.read_text() + "\n[forgejo]\n")
         with self.assertRaises(ConfigRefusal):
             load(self.path)
+
+
+class FakeProvisioner:
+    def __init__(self, unready=None, failure=None):
+        self.unready, self.failure = unready, failure
+        self.calls = []
+
+    def prepare(self):
+        if self.unready:
+            raise self.unready
+
+    def provision(self, instance_id, account):
+        self.calls.append((instance_id, account))
+        if self.failure:
+            raise self.failure
+
+
+class GitHubApplyTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        self.config = load(github_config(self.directory, live=True))
+        self.clock = Clock()
+        self.aws = FakeAws(spot_quote=quote(clock=self.clock))
+
+    def apply(self, provisioner):
+        labels = list(self.config.worker.labels)
+        transport = FakeTransport(queued=[1], jobs={1: [job(10, labels=labels)]})
+        observer = ConfiguredGitHubObserver(self.config, transport, {"GH": "synthetic_token"})
+        return Controller(
+            self.config, observer=observer, aws=self.aws, clock=self.clock, provisioner=provisioner
+        ).apply()
+
+    def row(self):
+        ledger = Ledger(self.config.state.database, clock=self.clock).connect()
+        self.addCleanup(ledger.close)
+        (operation,) = ledger.operations()
+        return operation
+
+    def test_one_launch_gets_one_config_and_later_passes_give_none(self):
+        provisioner = FakeProvisioner()
+        result = self.apply(provisioner)
+        self.assertEqual(result["decision"], "launched", result)
+        self.assertNotIn("fleet", result)
+        instance_id = result["instance_id"]
+        self.aws.instances_result = [
+            instance(instance_id, operation=self.row().id, expires_at=self.clock.now + 3600)
+        ]
+        self.apply(provisioner)
+        self.assertEqual(provisioner.calls, [(instance_id, self.aws.account)])
+
+    def test_a_failed_config_keeps_the_instance_and_is_not_retried(self):
+        for failure in (ProviderRefusal("GITHUB_JITCONFIG_STORE_FAILED", "x", True), RuntimeError("boom")):
+            with self.subTest(failure=type(failure).__name__):
+                self.setUp()
+                provisioner = FakeProvisioner(failure=failure)
+                result = self.apply(provisioner)
+                self.assertEqual(result["decision"], "launch_failed", result)
+                self.assertEqual(result["reasons"], ["github_runner_not_provisioned"])
+                operation = self.row()
+                self.assertEqual((operation.state, operation.instance_id), ("starting", result["instance_id"]))
+                self.aws.instances_result = [
+                    instance(operation.instance_id, operation=operation.id, expires_at=self.clock.now + 3600)
+                ]
+                self.apply(provisioner)
+                self.assertEqual(len(provisioner.calls), 1)
+                self.assertEqual(self.aws.run_count, 1)
+                self.assertEqual(self.aws.terminated, [])
+
+    def test_no_launch_when_no_runner_could_be_registered(self):
+        result = self.apply(FakeProvisioner(unready=ObservationRefusal("GITHUB_UNEXPECTED_STATUS", "HTTP 403")))
+        self.assertEqual((result["decision"], self.aws.run_count), ("refused", 0), result)
+        self.assertIn("github_runner_unready", result["reasons"])
+
+    def test_a_resumed_intent_gets_one_config_or_is_not_sent(self):
+        self.aws.run_error = ProviderRefusal("AWS_UNCERTAIN", "Timeout", uncertain=True)
+        provisioner = FakeProvisioner()
+        self.assertEqual(self.apply(provisioner)["decision"], "uncertain")
+        self.assertEqual(provisioner.calls, [])
+        self.aws.run_error = None
+        sent = len(self.aws.mutations())
+        unready = FakeProvisioner(unready=ObservationRefusal("GITHUB_UNAVAILABLE"))
+        self.assertEqual(self.apply(unready)["reasons"], ["github_runner_unready"])
+        self.assertEqual(len(self.aws.mutations()), sent)
+        result = self.apply(provisioner)
+        self.assertEqual(result["decision"], "resumed", result)
+        self.assertEqual(provisioner.calls, [(result["instance_id"], self.aws.account)])
+
+    def test_an_instance_known_only_from_the_inventory_gets_no_config(self):
+        self.aws.run_error = ProviderRefusal("AWS_UNCERTAIN", "Timeout", uncertain=True)
+        provisioner = FakeProvisioner()
+        self.apply(provisioner)
+        self.aws.run_error = None
+        self.aws.instances_result = [
+            instance(operation=self.row().id, expires_at=self.clock.now + 3600)
+        ]
+        self.apply(provisioner)
+        self.assertEqual(provisioner.calls, [])
+
+
+class RunnerProvisionerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config = load(github_config(directory.name, live=True))
+
+    def test_it_refuses_the_queue_token_and_a_token_without_access(self):
+        transport = RunnerApi()
+        with self.assertRaises(ObservationRefusal):
+            RunnerProvisioner(self.config, transport=transport, client=object(),
+                              environ={"GH": "same", "GHR": "same"}).prepare()
+        self.assertEqual(transport.calls, [])
+        transport.error = ObservationRefusal("FORGEJO_UNEXPECTED_STATUS", "HTTP 403")
+        with self.assertRaises(ObservationRefusal) as caught:
+            RunnerProvisioner(self.config, transport=transport, client=object(),
+                              environ={"GH": "queue", "GHR": "writer"}).prepare()
+        self.assertEqual(caught.exception.reason, "GITHUB_UNEXPECTED_STATUS")
+        with self.assertRaises(ObservationRefusal) as caught:
+            RunnerProvisioner(self.config, transport=transport, client=object(), environ={}).prepare()
+        self.assertEqual(caught.exception.reason, "GITHUB_TOKEN_MISSING")
+
+
+class RunnerApi:
+    """A fake of the runner list, read and delete."""
+
+    def __init__(self, runners=()):
+        self.records = {record["id"]: record for record in runners}
+        self.error = None
+        self.calls = []
+
+    def get(self, url, headers):
+        self.calls.append(("get", url))
+        if self.error:
+            raise self.error
+        if "?" in url:
+            return json.dumps({"total_count": len(self.records), "runners": list(self.records.values())}).encode()
+        return json.dumps(self.records[int(url.rsplit("/", 1)[1])]).encode()
+
+    def delete(self, url, headers):
+        self.calls.append(("delete", url))
+        del self.records[int(url.rsplit("/", 1)[1])]
+
+
+def runner(runner_id, name, status="offline", busy=False):
+    return {"id": runner_id, "name": name, "status": status, "busy": busy}
+
+
+class GitHubPruneTests(unittest.TestCase):
+    def test_only_stale_runners_of_this_fleet_are_deleted(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = github_config(directory.name, live=True)
+        with path.open("a") as handle:
+            handle.write('\n[registration_cleanup]\ntoken_env = "GHP"\n')
+        config = load(path)
+        api = RunnerApi([
+            runner(1, "ci-burst-i-0123456789abcdef0"),
+            runner(2, "ci-burst-i-0123456789abcdef1", "online"),
+            runner(3, "ci-burst-i-0123456789abcdef2", busy=True),
+            runner(4, "my-own-runner"),
+            runner(5, "burst-host"),
+        ])
+        client = GitHubRunners("example/repo", "synthetic_token", api)
+        clock = Clock()
+        self.assertEqual(prune(config, apply=True, clock=clock, client=client)["deleted"], [])
+        clock.advance(3600 + 600)
+        self.assertEqual(prune(config, apply=True, clock=clock, client=client)["deleted"], [1])
+        self.assertEqual(sorted(api.records), [2, 3, 4, 5])
+
+
+class GitHubConfigTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+
+    def test_the_runner_token_is_separate_and_required_for_apply(self):
+        for extra in (
+            'qualification = "live-verified"',
+            'runner_token_env = "GH"',
+            'runner_token_env = "GHR"\nrunner_token_file = "x"',
+            'qualification = "yes"',
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ConfigRefusal):
+                load(github_config(self.directory, extra=extra))
+
+    def test_a_file_without_the_new_keys_keeps_its_digest(self):
+        plain = _config_snapshot(load(github_config(self.directory)))["other_settings_sha256"]
+        explicit = load(github_config(self.directory, extra='qualification = "fixtures-only"'))
+        self.assertEqual(_config_snapshot(explicit)["other_settings_sha256"], plain)
+        live = load(github_config(self.directory, live=True))
+        self.assertNotEqual(_config_snapshot(live)["other_settings_sha256"], plain)
 
 
 if __name__ == "__main__":

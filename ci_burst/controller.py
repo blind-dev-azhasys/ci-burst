@@ -14,6 +14,10 @@ definite, capacity-related provider rejection may advance the same operation to
 the next candidate, in order, because that rejection proves no instance was
 created.
 
+With ``[github]``, the instance that a launch request returns gets one runner config, once: the call follows the
+write of its instance identifier, after which no pass sends that intent again. An instance that the ledger learns of
+from the inventory alone, or whose config step failed or was interrupted, gets none and ends itself.
+
 A launch intent is durable before the cloud request. While an intent has no
 confirmed instance, apply resumes that same frozen request and client token
 instead of allocating a replacement; EC2 idempotency makes the retry safe and
@@ -49,6 +53,7 @@ from .errors import ConfigRefusal, DeadlineRefusal, PASS_DEADLINE_EXCEEDED, Prov
 from .export import _read_event_file, _refuse_constant, _refuse_repeated_member, _write_atomic, default_record_path
 from .forgejo import ForgejoObserver
 from .github import ConfiguredGitHubObserver
+from .github_jitconfig import RunnerProvisioner
 from .launch_evidence import read_launch_evidence
 from .ledger import Ledger, current_window
 from .money import format_money
@@ -221,7 +226,7 @@ class CandidatePlan:
 
 
 class Controller:
-    def __init__(self, config, *, observer=None, aws=None, ledger=None, clock=time.time):
+    def __init__(self, config, *, observer=None, aws=None, ledger=None, clock=time.time, provisioner=None):
         self.config = config
         self.clock = clock
         observer_type = ForgejoObserver if config.github is None else ConfiguredGitHubObserver
@@ -229,6 +234,7 @@ class Controller:
         self.aws = aws or Aws(config, clock=clock)
         self.ledger = ledger or Ledger(config.state.database, clock=clock)
         self.cost = CostModel.from_config(config)
+        self.provisioner = None if config.github is None else provisioner or RunnerProvisioner(config)
 
     # -- operation ------------------------------------------------------
     def plan(self):
@@ -377,6 +383,12 @@ class Controller:
             self._fleet_evidence(observation, result, deadline=deadline)
             return result
         result.update(decision)
+        unready = self._runner_unready()
+        if unready is not None:
+            result["decision"] = "refused"
+            result["reasons"].append("github_runner_unready")
+            result["refusal"] = unready
+            return result
         launched = self._launch(result, decision, plans, account, deadline)
         self._fleet_evidence(observation, launched, deadline=deadline)
         return launched
@@ -735,6 +747,8 @@ class Controller:
         so a slow or refused read cannot consume the admission budget. A read or
         a write failure is reported in the result and does not refuse the pass.
         """
+        if self.config.forgejo is None:
+            return  # no registration snapshot for GitHub
         if deadline is not None and deadline - self.clock() < self.config.forgejo.timeout_seconds:
             result["fleet"] = {"available": False, "refusal": {"reason": PASS_DEADLINE_EXCEEDED}}
             return
@@ -1419,6 +1433,10 @@ class Controller:
                 # ownership and block admission instead.
                 attempt["decision"] = "refused"
                 attempt["reasons"] = ["unresolved_intent_request_damaged"]
+            elif (unready := self._runner_unready()) is not None:
+                attempt["decision"] = "refused"
+                attempt["reasons"] = ["github_runner_unready"]
+                attempt["refusal"] = unready
             else:
                 self._send(operation, operation.request(), attempt, "resumed", first_attempt=False)
             record = {
@@ -1500,7 +1518,39 @@ class Controller:
         result["instance_id"] = instance_ids[0]
         result["expires_at"] = operation.expires_at
         result["reservation"] = format_money(operation.reservation_micros)
+        if self.provisioner is not None:
+            self._provision(operation, instance_ids[0], result)
         return "accepted", None
+
+    def _runner_unready(self):
+        """The refusal that forbids a GitHub launch now, or ``None``; always ``None`` for Forgejo."""
+        if self.provisioner is None:
+            return None
+        try:
+            self.provisioner.prepare()
+        except Refusal as refusal:
+            return refusal.as_dict()
+        return None
+
+    def _provision(self, operation, instance_id, result):
+        """Give the accepted instance its runner config, once.
+
+        The caller has written ``instance_id``, so no later pass sends this intent or calls this again. A
+        failure keeps the operation and its instance as they are: the worker finds no usable config and
+        shuts down, or reaches its expiry.
+        """
+        try:
+            self.provisioner.provision(instance_id, operation.account)
+        except Refusal as refusal:
+            failure = refusal.as_dict()
+        except Exception as error:  # noqa: BLE001 - the launch is recorded and must stay reported
+            failure = {"reason": "GITHUB_JITCONFIG_STORE_FAILED", "detail": type(error).__name__}
+        else:
+            return
+        self.ledger.set_state(operation.id, "starting", detail="runner_not_provisioned")
+        result["decision"] = "launch_failed"
+        result["reasons"] = ["github_runner_not_provisioned"]
+        result["refusal"] = failure
 
     def _expire(self, slot, instances, result, *, deadline=None):
         """Terminate only an expired instance whose current ownership is verified."""

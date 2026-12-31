@@ -12,7 +12,7 @@ DECISIONS = {
     "would_launch": (
         "apply would launch workers now.",
         "Run apply or leave it to the schedule. apply reconciles first and also needs "
-        'forgejo.qualification = "live-verified" and the supported worker lifetime.',
+        'qualification = "live-verified" in [forgejo] or [github] and the supported worker lifetime.',
     ),
     "wait": ("apply would admit no new worker now.", "Nothing to do unless a listed reason asks for it."),
     "refused": ("The controller refuses to launch.", "Clear the listed causes, then run explain again."),
@@ -90,7 +90,10 @@ REASONS = {
     "FORGEJO_CONTRACT_UNQUALIFIED": ("The queue contract is not qualified on a live server.", "Qualify it, see Qualifying live support in docs/contracts.md."),
     "FORGEJO_TOKEN_MISSING": ("The configured token variable or token file is missing or empty.", "Set the source that the detail names."),
     "FORGEJO_TOKEN_INVALID": ("The token holds characters that a header cannot carry, or its token file is unsafe.", "Replace the token or fix the file named by the detail."),
-    "GITHUB_APPLY_UNSUPPORTED": ("No GitHub worker exists yet, so apply launches nothing.", "Use plan to read the GitHub queue, or configure [forgejo]."),
+    "GITHUB_CONTRACT_UNQUALIFIED": ("GitHub support is not qualified on a live repository.", "Run the live test in docs/github.md, then set github.qualification."),
+    "github_runner_unready": ("No runner could be registered for a new worker, so none is launched.", "Fix what the GitHub or AWS code with it names; see docs/github.md."),
+    "github_runner_not_provisioned": ("A launched worker got no runner config; it ends by itself.", "Fix what the code with it names; see docs/github.md."),
+    "GITHUB_JITCONFIG_STORE_FAILED": ("The runner config could not be stored.", "Check the controller's SSM policy, see docs/github.md."),
     "FORGEJO_UNAVAILABLE": ("Forgejo could not be reached.", "Check forgejo.base_url, the network and TLS."),
     "FORGEJO_UNEXPECTED_STATUS": ("Forgejo answered with an error status.", "401 or 403: check the token's owner scope. 404: check forgejo.repository."),
     "FORGEJO_REDIRECT_REFUSED": ("Forgejo redirected, which is never followed.", "Set forgejo.base_url to the final address."),

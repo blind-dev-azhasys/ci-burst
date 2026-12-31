@@ -13,23 +13,30 @@ expired instances); a reused name registers a new id with a new clock; an id
 that returns with another uuid starts a new clock too, and the id and uuid are
 read again before every delete; losing the state file only restarts the clocks.
 Without ``apply`` nothing is deleted.
+
+``[github]``: the same clocks apply to runners named ``ci-burst-<instance-id>`` that are offline and not busy.
+GitHub has no uuid; the name, which holds the instance id, stands in for it.
 """
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
 from .config import REGISTRATION_STATE_FILE as STATE_FILE, WORKER_LIFETIME_SECONDS
 from .errors import ConfigRefusal, ObservationRefusal
 from .export import _read_event_file, _refuse_constant, _refuse_repeated_member, _write_atomic
-from .forgejo import _FORBIDDEN_DETAILS, _configured_token, ForgejoObserver, ForgejoRegistrations
+from .forgejo import _FORBIDDEN_DETAILS, _configured_token, ForgejoObserver, ForgejoRegistrations, UrllibTransport
+from .github_jitconfig import GitHubRunners
 
 #: ``deploy/runner/bootstrap.sh`` registers ``burst-<hostname>``; no other name is this fleet's.
 NAME_PREFIX = "burst-"
 MAX_STATE_BYTES = 16 * 1024 * 1024
 #: With a 401 or a 403, the refusals that every later request of the run would meet too.
-_RUN_ENDING = ("FORGEJO_TOKEN_MISSING", "FORGEJO_TOKEN_INVALID", "FORGEJO_UNAVAILABLE")
+_RUN_ENDING = ("FORGEJO_TOKEN_MISSING", "FORGEJO_TOKEN_INVALID", "FORGEJO_UNAVAILABLE", "GITHUB_UNAVAILABLE")
+#: The names that ``github_jitconfig.provision_runner`` gives.
+_GITHUB_NAME = re.compile(r"ci-burst-i-[0-9a-f]{8,32}")
 
 
 def prune(config, *, apply=False, clock=time.time, observer=None, client=None):
@@ -49,13 +56,18 @@ def prune(config, *, apply=False, clock=time.time, observer=None, client=None):
     if apply and _holds_the_queue_token(config, settings):
         source = "registration_cleanup.token_file" if settings.token_file is not None else "registration_cleanup.token_env"
         raise ConfigRefusal(
-            "CONFIG_INVALID", f"{source}: must hold a different token than the forgejo token"
+            "CONFIG_INVALID",
+            f"{source}: must hold a different token than the {'forgejo' if config.github is None else 'github'} token",
         )
     # A refusal of the list escapes here, before the state file is read or written.
-    listed = (observer or ForgejoObserver(config)).registrations()
+    if config.github is not None:
+        client = client or _github_client(config, settings)
+        listed = (observer or client).registrations()
+    else:
+        listed = (observer or ForgejoObserver(config)).registrations()
     now = int(clock())  # after the list: a first sight is never earlier than the answer that shows the registration
     stored, state_reset = _read_state(path)
-    ours = [registration for registration in listed if _ours(registration)]
+    ours = [registration for registration in listed if _ours(registration, config)]
     tracked = {registration.id: _first_seen(registration, stored, now) for registration in ours}
     threshold = WORKER_LIFETIME_SECONDS + settings.margin_seconds
     due = sorted(
@@ -82,25 +94,35 @@ def prune(config, *, apply=False, clock=time.time, observer=None, client=None):
             max_response_bytes=config.forgejo.max_response_bytes,
             token_file=settings.token_file,
         )
-        _delete(chosen, client, tracked, report)
+        _delete(chosen, client, tracked, report, config)
     _write_state(path, tracked)
     report["tracked"] = len(tracked)
     report["decision"] = "prune_failed" if report["failed"] else ("pruned" if apply else "planned")
     return report
 
 
+def _github_client(config, settings):
+    github = config.github
+    token = _configured_token(settings.token_env, settings.token_file, os.environ)
+    transport = UrllibTransport(github.timeout_seconds, github.max_response_bytes)
+    return GitHubRunners(github.repository, token, transport)
+
+
 def _holds_the_queue_token(config, settings):
     """True when both configured sources yield one non-empty token value: the prune would write with the queue token."""
     try:
-        queue = _configured_token(config.forgejo.token_env, config.forgejo.token_file, os.environ)
+        forge = config.forgejo or config.github
+        queue = _configured_token(forge.token_env, forge.token_file, os.environ)
         prune = _configured_token(settings.token_env, settings.token_file, os.environ)
     except ObservationRefusal:
         return False
     return bool(queue) and queue == prune
 
 
-def _ours(registration):
-    """The shape of this fleet's workers: ephemeral, and named by the bootstrap."""
+def _ours(registration, config):
+    """The shape of this fleet's workers: ephemeral, and named by the bootstrap or, on GitHub, the controller."""
+    if config.github is not None:
+        return _GITHUB_NAME.fullmatch(registration.name) is not None
     return registration.ephemeral and registration.name.startswith(NAME_PREFIX)
 
 
@@ -110,7 +132,7 @@ def _first_seen(registration, stored, now):
     return (uuid, first_seen) if uuid == registration.uuid else (registration.uuid, now)
 
 
-def _delete(chosen, client, tracked, report):
+def _delete(chosen, client, tracked, report, config):
     """Read each registration again by id and delete it.
 
     A refusal about one registration does not stop the others: candidates go oldest first, so it would
@@ -120,7 +142,7 @@ def _delete(chosen, client, tracked, report):
     for registration in chosen:
         try:
             current = client.read(registration.id)
-            reason = _skip_reason(registration, current)
+            reason = _skip_reason(registration, current, config)
             if reason is None and not client.delete(registration.id):
                 reason = "gone"
         except ObservationRefusal as refusal:
@@ -136,7 +158,7 @@ def _delete(chosen, client, tracked, report):
             del tracked[registration.id]
 
 
-def _skip_reason(listed, current):
+def _skip_reason(listed, current, config):
     """Why the second read forbids the delete, or ``None``."""
     if current is None:
         return "gone"
@@ -144,7 +166,7 @@ def _skip_reason(listed, current):
         return "id_mismatch"
     if current.uuid != listed.uuid:
         return "uuid_changed"
-    if not _ours(current) or current.status != "offline":
+    if not _ours(current, config) or current.status != "offline":
         return "not_eligible"
     return None
 

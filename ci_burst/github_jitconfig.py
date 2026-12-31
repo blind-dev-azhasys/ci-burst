@@ -1,6 +1,7 @@
 """Register one just-in-time GitHub runner for one worker and store its config for that worker only.
 
-Experimental and not called by ``apply``, which refuses a ``[github]`` configuration.
+Experimental: ``apply`` calls it once for an instance that its own launch request returned, when
+``github.qualification`` is ``live-verified``.
 ``bootstrap-github.sh`` reads the stored value from ``/ci-burst/runner/jitconfig/<instance-id>``.
 
 The config holds the runner's own credential: neither it nor the token is put in a log or a refusal.
@@ -11,11 +12,13 @@ stored as an advanced parameter (up to 8192 characters, which AWS charges for); 
 """
 
 import json
+import os
 import re
+from types import SimpleNamespace
 
 from .aws import Aws, _setup_failures, _translate
 from .errors import ObservationRefusal, ProviderRefusal, Refusal
-from .forgejo import UrllibTransport, _decode_json
+from .forgejo import UrllibTransport, _configured_token, _decode_json
 from .github import _REPOSITORY, _TOKEN, API
 
 PARAMETER_PREFIX = "/ci-burst/runner/jitconfig/"
@@ -23,6 +26,10 @@ STANDARD_LIMIT = 4096
 ADVANCED_LIMIT = 8192
 #: The runner group that every repository has.
 DEFAULT_RUNNER_GROUP = 1
+#: The tag that the worker policy compares with ``ec2:SourceInstanceARN``.
+INSTANCE_TAG = "ci-burst:instance-arn"
+#: A listing longer than this refuses.
+MAX_RUNNER_PAGES = 10
 #: The same shapes as bootstrap-github.sh accepts.
 _INSTANCE_ID = re.compile(r"i-[0-9a-f]{8,32}")
 _CONFIG = re.compile(r"[A-Za-z0-9+/]+={0,2}")
@@ -86,11 +93,49 @@ class GitHubRunners:
         return runner_id, config
 
     def delete(self, runner_id):
-        """Delete one registration; only a 204 succeeds."""
+        """Delete one registration. ``True`` for a 204, ``False`` for a 404; anything else refuses."""
         try:
             self._transport.delete(f"{self._base}/{runner_id}", self._headers)
         except ObservationRefusal as refusal:
+            if refusal.detail == "HTTP 404":
+                return False
             raise _github(refusal) from None
+        return True
+
+    def read(self, runner_id):
+        """Return one registration, or ``None`` when GitHub has none with this id."""
+        try:
+            body = self._transport.get(f"{self._base}/{runner_id}", self._headers)
+        except ObservationRefusal as refusal:
+            if refusal.detail == "HTTP 404":
+                return None
+            raise _github(refusal) from None
+        return _registration(_decode_json(body, "GITHUB_INVALID_JSON"))
+
+    def page(self, number):
+        """Return ``(total, registrations)`` of one page of the runner list."""
+        try:
+            body = self._transport.get(f"{self._base}?per_page=100&page={number}", self._headers)
+        except ObservationRefusal as refusal:
+            raise _github(refusal) from None
+        payload = _decode_json(body, "GITHUB_INVALID_JSON")
+        records = payload.get("runners") if isinstance(payload, dict) else None
+        total = payload.get("total_count") if isinstance(payload, dict) else None
+        if not isinstance(records, list) or type(total) is not int:
+            raise ObservationRefusal("GITHUB_UNEXPECTED_SHAPE", "runners")
+        return total, [_registration(record) for record in records]
+
+    def registrations(self):
+        """Every registration of the repository, or a refusal."""
+        listed = []
+        for number in range(1, MAX_RUNNER_PAGES + 1):
+            total, records = self.page(number)
+            listed += records
+            if len(listed) >= total:
+                return listed
+            if not records:
+                break
+        raise ObservationRefusal("GITHUB_RESPONSE_INCOMPLETE", "runners")
 
     def remove_after(self, runner_id, failure):
         """Remove the runner and raise ``failure``; say so when the removal fails too."""
@@ -108,8 +153,9 @@ class GitHubRunners:
 class SsmJitConfigStore:
     """Write one SecureString for each instance, and never replace one."""
 
-    def __init__(self, config, client=None):
+    def __init__(self, config, account, client=None):
         self._config = config
+        self._account = account
         self._client = client
 
     def connect(self):
@@ -132,6 +178,10 @@ class SsmJitConfigStore:
                 Type="SecureString",
                 Tier="Advanced" if len(value) > STANDARD_LIMIT else "Standard",
                 Overwrite=False,
+                Tags=[{
+                    "Key": INSTANCE_TAG,
+                    "Value": f"arn:aws:ec2:{self._config.aws.region}:{self._account}:instance/{instance_id}",
+                }],
             )
         except Exception as error:  # noqa: BLE001 - reduced to a code; the message could quote the value
             refusal = _translate(error)
@@ -140,6 +190,50 @@ class SsmJitConfigStore:
             ) from None
         if not isinstance(response, dict) or type(response.get("Version")) is not int:
             raise ProviderRefusal("GITHUB_JITCONFIG_STORE_FAILED", "unexpected answer", uncertain=True)
+
+
+class RunnerProvisioner:
+    """The controller's side of ``[github]``. ``transport``, ``client`` and ``environ`` are test seams."""
+
+    def __init__(self, config, *, transport=None, client=None, environ=None):
+        self._config = config
+        self._transport = transport
+        self._client = client
+        self._environ = os.environ if environ is None else environ
+        self._runners = None
+
+    def prepare(self):
+        """Refuse before a launch when no runner could be registered for it.
+
+        It reads the runner token, lists the runners (which needs administrator access) and builds the
+        SSM client. It does not prove that the store is permitted.
+        """
+        if self._runners is not None:
+            return
+        github = self._config.github
+        try:
+            token = _configured_token(github.runner_token_env, github.runner_token_file, self._environ)
+        except ObservationRefusal as refusal:
+            raise _github(refusal) from None
+        try:
+            queue = _configured_token(github.token_env, github.token_file, self._environ)
+        except ObservationRefusal:
+            queue = None
+        if token == queue:
+            raise ObservationRefusal("GITHUB_TOKEN_INVALID", "the runner token is the queue token")
+        transport = self._transport or UrllibTransport(github.timeout_seconds, github.max_response_bytes)
+        runners = GitHubRunners(github.repository, token, transport)
+        runners.page(1)
+        store = SsmJitConfigStore(self._config, None, self._client)
+        store.connect()
+        self._client = store._client
+        self._runners = runners
+
+    def provision(self, instance_id, account):
+        """Register and store the runner of one instance; the caller calls this once for an instance."""
+        self.prepare()
+        store = SsmJitConfigStore(self._config, account, self._client)
+        return provision_runner(instance_id, self._config.worker.labels, self._runners, store)
 
 
 def provision_runner(instance_id, labels, runners, store):
@@ -159,6 +253,21 @@ def provision_runner(instance_id, labels, runners, store):
     except Exception as error:  # noqa: BLE001 - the registration must not outlive a failed store
         runners.remove_after(runner_id, ProviderRefusal("GITHUB_JITCONFIG_STORE_FAILED", type(error).__name__, True))
     return runner_id
+
+
+def _registration(record):
+    """One runner record. ``uuid`` is the name, which holds the instance id; a busy runner is not ``offline``."""
+    values = record if isinstance(record, dict) else {}
+    runner_id, name, status, busy = (values.get(key) for key in ("id", "name", "status", "busy"))
+    if (
+        type(runner_id) is not int
+        or runner_id < 1
+        or not isinstance(name, str)
+        or status not in ("online", "offline")
+        or type(busy) is not bool
+    ):
+        raise ObservationRefusal("GITHUB_UNEXPECTED_SHAPE", "runner")
+    return SimpleNamespace(id=runner_id, uuid=name, name=name, ephemeral=True, status="busy" if busy else status)
 
 
 def _has_labels(records, labels):
