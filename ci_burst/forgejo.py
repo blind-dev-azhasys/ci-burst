@@ -65,6 +65,8 @@ class Attempt:
     status: str
     labels: tuple
     needs: tuple
+    #: The job's name, for a caller that admits by name; empty when the server sends none.
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -181,9 +183,9 @@ class UrllibTransport:
         """Send one DELETE; only a 204 succeeds. The refusals are ``get``'s, so a 404 is the caller's to judge."""
         self._exchange("DELETE", url, headers, 204)
 
-    def post(self, url, headers, data):
-        """Send one POST and return the body of a 201 response. The refusals are ``get``'s."""
-        return self._exchange("POST", url, headers, 201, data)
+    def post(self, url, headers, data, accepted=201):
+        """Send one POST and return the body of an ``accepted`` response. The refusals are ``get``'s."""
+        return self._exchange("POST", url, headers, accepted, data)
 
     def _exchange(self, method, url, headers, accepted, data=None):
         request = _request(urllib.request.Request, url, headers=headers, method=method, data=data)
@@ -703,7 +705,9 @@ def _reduce(records, worker_labels):
         if not set(labels).issubset(worker_labels):
             incompatible += 1
             continue
-        attempts.append(Attempt(handle=handle, job_id=job_id, attempt=attempt, status=status, labels=labels, needs=needs))
+        name = record.get("name")
+        attempts.append(Attempt(handle=handle, job_id=job_id, attempt=attempt, status=status, labels=labels, needs=needs,
+                                name=name if isinstance(name, str) else ""))
     attempts.sort(key=lambda item: (item.job_id, item.attempt, item.handle))
     return Observation(
         contract=CONTRACT,

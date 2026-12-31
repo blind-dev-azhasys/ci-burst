@@ -124,6 +124,8 @@ and an approval by a review bot or a maintainer. The agents follow
 - [Configuration](docs/configuration.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Contributing](CONTRIBUTING.md) and [security reports](SECURITY.md)
+- [Overflow to GitHub-hosted runners](docs/overflow.md): run waiting Forgejo jobs in the GitHub mirror of
+  the project. No AWS account needed. Experimental.
 - [GitHub workers](docs/github.md): experimental, not yet tested live.
 - [Changelog](CHANGELOG.md) and [releases](https://github.com/mikomiel/ci-burst/releases)
 

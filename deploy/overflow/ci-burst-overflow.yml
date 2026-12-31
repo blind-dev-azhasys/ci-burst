@@ -1,0 +1,42 @@
+# One overflow worker: a GitHub-hosted runner that takes one queued job of this project's Forgejo repository.
+# Copy this file to .github/workflows/ and worker.sh to .github/ci-burst/ in the mirrored project, through a
+# pull request on Forgejo. `ci-burst overflow apply` dispatches it. See docs/overflow.md of ci-burst.
+name: ci-burst overflow
+run-name: ci-burst ${{ inputs.key }}
+on:
+  workflow_dispatch:
+    inputs:
+      key: {type: string, required: true, description: ledger key of this dispatch}
+      handle: {type: string, required: true, description: Forgejo job attempt handle}
+      labels: {type: string, required: true, description: Forgejo runner labels}
+      runs_on: {type: string, required: true, description: GitHub runner label}
+      job_timeout_minutes: {type: string, required: true, description: limit of the Forgejo job}
+      workflow_timeout_minutes: {type: string, required: true, description: limit of this run}
+permissions:
+  contents: read
+jobs:
+  worker:
+    # The mirror also receives this file on Forgejo, where the job must never run.
+    if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: ${{ fromJSON(inputs.workflow_timeout_minutes) }}
+    env:
+      CIB_KEY: ${{ inputs.key }}
+      CIB_HANDLE: ${{ inputs.handle }}
+      CIB_LABELS: ${{ inputs.labels }}
+      CIB_JOB_TIMEOUT_MINUTES: ${{ inputs.job_timeout_minutes }}
+      CIB_FORGE_URL: ${{ vars.CI_BURST_FORGE_URL }}
+      CIB_FORGE_CONNECT: ${{ vars.CI_BURST_FORGE_CONNECT }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci-burst
+      - name: Install the runner and reach the forge
+        run: bash .github/ci-burst/worker.sh prepare
+      - name: Register one ephemeral runner
+        env:
+          CIB_REGISTRATION_TOKEN: ${{ secrets.CI_BURST_REGISTRATION_TOKEN }}
+        run: bash .github/ci-burst/worker.sh register
+      - name: Run the job
+        run: bash .github/ci-burst/worker.sh run

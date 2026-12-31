@@ -1,0 +1,40 @@
+# Overflow of one Forgejo repository onto GitHub-hosted runners of its mirror. See docs/overflow.md.
+deployment = "example-overflow"
+
+[forgejo]
+base_url = "https://forge.example.com"
+repository = "example/app"
+token_file = "forgejo-queue.token"          # reads the queue and the runner list
+cleanup_token_file = "forgejo-prune.token"  # deletes registrations; remove the line to disable prune
+
+[github]
+repository = "example-org/app"              # the private mirror of the same project
+workflow = "ci-burst-overflow.yml"
+ref = "main"
+token_file = "github-dispatch.token"        # fine-grained: Actions read and write on the mirror only
+
+[limits]
+max_running = 10
+min_queue_wait_seconds = 120                # your own runners get each job first
+monthly_minutes = 20000                     # standard Linux x64 minutes, this deployment only
+
+# Pools are tried in order: put the smallest first.
+[[pool]]
+name = "standard"
+labels = ["docker"]                         # a job overflows when all of its labels are here
+jobs = ["lint*", "test*"]                   # and its name matches; remove to admit every job
+runs_on = "ubuntu-latest"
+image = "docker.io/library/node:24-trixie"  # or "host" to run steps on the GitHub runner itself
+job_timeout_minutes = 50
+
+[[pool]]
+name = "large"
+labels = ["docker-large"]
+runs_on = "your-16-core-runner"             # a GitHub larger runner of the organization
+image = "docker.io/library/node:24-trixie"
+job_timeout_minutes = 120
+minute_cost = 7                             # its price per minute relative to the standard runner
+max_running = 2
+
+[state]
+database = "overflow.db"

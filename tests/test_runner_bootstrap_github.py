@@ -12,8 +12,13 @@ import os
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import check_prerequisites  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOTSTRAP = ROOT / "deploy" / "runner" / "bootstrap-github.sh"
@@ -218,6 +223,14 @@ class GitHubBootstrapTests(unittest.TestCase):
     def test_the_user_data_stays_under_the_ec2_limit_and_parses(self):
         self.assertLess(len(BOOTSTRAP.read_bytes()), 16384)
         subprocess.run(["bash", "-n", str(BOOTSTRAP)], check=True)
+
+
+class PrerequisiteBootstrapTests(unittest.TestCase):
+    def test_the_expected_user_data_is_the_github_script_with_the_configured_lifetime(self):
+        config = SimpleNamespace(forgejo=None, aws=SimpleNamespace(max_lifetime_seconds=21600))
+        expected = check_prerequisites._repository_bootstrap(config)
+        self.assertIn(b"\nLIFETIME_SECONDS=21600\n", expected)
+        self.assertNotIn(b"\nLIFETIME_SECONDS=3600\n", expected)
 
 
 if __name__ == "__main__":

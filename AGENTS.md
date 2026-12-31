@@ -1,7 +1,7 @@
 # ci-burst agent instructions
 
-ci-burst is a small controller that adds AWS Spot runners while one Forgejo
-repository has queued jobs. Licence: GPL-3.0-only. GitHub is the only
+ci-burst is a small controller that adds runners (AWS Spot, or GitHub-hosted)
+while one Forgejo repository has queued jobs. Licence: GPL-3.0-only. GitHub is the only
 writable source and pull-request surface; the target branch is `main`.
 Non-goals: another scheduler, a web service in the product, a provider plugin
 framework, a dependency on a private platform. A generated page that something
@@ -35,7 +35,9 @@ npm run check:spec
 
 - Forgejo is the only scheduler and the only job-result authority. A VM
   launch is not a passed job.
-- The scope is one Forgejo repository and one AWS Spot backend.
+- The scope of a deployment is one Forgejo repository and one backend: AWS
+  Spot workers, or GitHub-hosted runners in the mirror of that repository
+  (`docs/overflow.md`).
 - The controller observes by default. It launches only on an explicit
   `apply`. The shipped `qualification = "fixtures-only"` default blocks
   `apply` until an operator records live qualification evidence.
