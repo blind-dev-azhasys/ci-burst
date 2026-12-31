@@ -429,6 +429,17 @@ class AdapterTests(unittest.TestCase):
                 CreditSpecification(present=True, value=None),
             )
 
+    def test_an_inventory_request_never_names_more_identifiers_than_the_provider_accepts(self):
+        requests = []
+
+        class Client:
+            def describe_instances(self, InstanceIds):
+                requests.append(len(InstanceIds))
+                return {"Reservations": []}
+
+        Aws(self.config, client=Client()).instances([f"i-{index}" for index in range(1001)])
+        self.assertEqual(requests, [1000, 1])
+
     def test_template_must_terminate_on_shutdown(self):
         self.client.responses = [
             {
