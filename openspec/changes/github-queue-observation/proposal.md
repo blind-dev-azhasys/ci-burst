@@ -5,7 +5,8 @@ ci-burst reads only a Forgejo queue. A repository on GitHub with self-hosted run
 ## What Changes
 
 - Add an experimental read-only reader of the queued jobs of one GitHub repository, run by hand.
-- The controller, the configuration, the worker and every AWS permission stay as they are.
+- A `[github]` table may replace `[forgejo]`: `plan` then reads GitHub, and `apply` refuses.
+- The worker and every AWS permission stay as they are.
 
 ## Capabilities
 
@@ -19,4 +20,4 @@ None.
 
 ## Impact
 
-`ci_burst/github.py` and its tests. No dependency, no schema change, no cloud call.
+`ci_burst/github.py`, the configuration loader, the choice of observer and their tests. No dependency, no schema change, no cloud call.

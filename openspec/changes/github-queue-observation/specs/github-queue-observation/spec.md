@@ -16,3 +16,11 @@ The reader SHALL refuse, and SHALL NOT report an empty queue, when an answer is 
 #### Scenario: More records than one page
 - **WHEN** a list reports more records than it returns
 - **THEN** the read refuses
+
+### Requirement: A GitHub configuration never launches
+
+`apply` SHALL refuse a configuration with a `[github]` table.
+
+#### Scenario: Apply with GitHub
+- **WHEN** an operator runs `apply` with a `[github]` table
+- **THEN** it refuses with `GITHUB_APPLY_UNSUPPORTED` and launches nothing

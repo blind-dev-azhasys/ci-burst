@@ -103,6 +103,17 @@ class ForgejoConfig:
 
 
 @dataclass(frozen=True)
+class GitHubConfig:
+    """The experimental GitHub queue: ``plan`` reads it, and ``apply`` refuses (no GitHub worker exists)."""
+
+    repository: str
+    token_env: str | None
+    token_file: Path | None
+    timeout_seconds: int
+    max_response_bytes: int
+
+
+@dataclass(frozen=True)
 class WorkerConfig:
     labels: tuple
 
@@ -207,7 +218,8 @@ class RegistrationCleanupConfig:
 class Config:
     deployment: str
     path: Path
-    forgejo: ForgejoConfig
+    #: ``None`` when the file has ``[github]`` instead.
+    forgejo: ForgejoConfig | None
     worker: WorkerConfig
     controller: ControllerConfig
     aws: AwsConfig
@@ -215,6 +227,7 @@ class Config:
     state: StateConfig
     #: ``None`` when the ``[registration_cleanup]`` table is absent: no prune.
     registration_cleanup: RegistrationCleanupConfig | None = None
+    github: GitHubConfig | None = None
 
     @property
     def hourly_ceiling(self):
@@ -237,6 +250,8 @@ class Config:
 
     def require_live_contract(self):
         """Refuse live admission until the operator declares live evidence."""
+        if self.github is not None:
+            raise ConfigRefusal("GITHUB_APPLY_UNSUPPORTED", "no GitHub worker exists yet; only plan reads [github]")
         if self.forgejo.qualification != "live-verified":
             raise ConfigRefusal(
                 "FORGEJO_CONTRACT_UNQUALIFIED",
@@ -464,6 +479,8 @@ def _registration_cleanup(raw, forgejo, ledger, config_path):
     if "registration_cleanup" not in raw:
         return None
     where = "registration_cleanup"
+    if forgejo is None:
+        _fail(where, "prunes Forgejo registrations only")
     table = _table(raw[where], where, ("token_env", "token_file", "cap", "margin_seconds"))
     token_env, token_file = _token_source(table, where, config_path)
     if token_env is not None and token_env == forgejo.token_env:
@@ -486,6 +503,15 @@ def _registration_cleanup(raw, forgejo, ledger, config_path):
     )
 
 
+def _github(value, config_path):
+    table = _table(value, "github", ("repository", "token_env", "token_file", "timeout_seconds", "max_response_bytes"))
+    repository = _string(table, "repository", "github", pattern=_REPOSITORY, pattern_name="owner/name")
+    token_env, token_file = _token_source(table, "github", config_path)
+    timeout = _integer(table, "timeout_seconds", "github", minimum=1, maximum=60, required=False)
+    limit = _integer(table, "max_response_bytes", "github", minimum=1024, maximum=64_000_000, required=False)
+    return GitHubConfig(repository, token_env, token_file, timeout or 10, limit or 8_000_000)
+
+
 def load(path):
     """Load and validate a configuration file, or raise ``ConfigRefusal``."""
     config_path = Path(path)
@@ -501,7 +527,7 @@ def load(path):
     _table(
         raw,
         "config",
-        ("deployment", "controller", "forgejo", "worker", "aws", "budget", "state", "registration_cleanup"),
+        ("deployment", "controller", "forgejo", "github", "worker", "aws", "budget", "state", "registration_cleanup"),
     )
 
     deployment = _string(raw, "deployment", "config", pattern=_DEPLOYMENT, pattern_name="a tag-safe name")
@@ -545,46 +571,52 @@ def load(path):
         min_queue_wait_seconds=0 if min_queue_wait_seconds is None else min_queue_wait_seconds,
     )
 
-    forgejo_table = _table(
-        raw.get("forgejo", {}),
-        "forgejo",
-        (
-            "base_url",
-            "repository",
-            "token_env",
-            "token_file",
-            "contract",
-            "qualification",
-            "timeout_seconds",
-            "max_response_bytes",
-        ),
-    )
-    contract = _string(forgejo_table, "contract", "forgejo")
-    if contract not in SUPPORTED_CONTRACTS:
-        _fail("forgejo.contract", "must name a supported contract: " + ", ".join(sorted(SUPPORTED_CONTRACTS)))
-    qualification = _string(forgejo_table, "qualification", "forgejo")
-    if qualification not in QUALIFICATIONS:
-        _fail("forgejo.qualification", "must be one of: " + ", ".join(QUALIFICATIONS))
-    repository = _string(forgejo_table, "repository", "forgejo", pattern=_REPOSITORY, pattern_name="owner/name")
-    token_env, token_file = _token_source(forgejo_table, "forgejo", config_path)
-    forgejo = ForgejoConfig(
-        base_url=_https_url(forgejo_table, "forgejo"),
-        repository=repository,
-        token_env=token_env,
-        token_file=token_file,
-        contract=contract,
-        qualification=qualification,
-        timeout_seconds=_integer(forgejo_table, "timeout_seconds", "forgejo", minimum=1, maximum=60, required=False) or 10,
-        max_response_bytes=_integer(
-            forgejo_table, "max_response_bytes", "forgejo", minimum=1024, maximum=64_000_000, required=False
+    if ("github" in raw) == ("forgejo" in raw):
+        _fail("config", "needs exactly one of [forgejo] and [github]")
+    forgejo = github = None
+    if "github" in raw:
+        github = _github(raw["github"], config_path)
+    else:
+        forgejo_table = _table(
+            raw.get("forgejo", {}),
+            "forgejo",
+            (
+                "base_url",
+                "repository",
+                "token_env",
+                "token_file",
+                "contract",
+                "qualification",
+                "timeout_seconds",
+                "max_response_bytes",
+            ),
         )
-        or 2_000_000,
-    )
+        contract = _string(forgejo_table, "contract", "forgejo")
+        if contract not in SUPPORTED_CONTRACTS:
+            _fail("forgejo.contract", "must name a supported contract: " + ", ".join(sorted(SUPPORTED_CONTRACTS)))
+        qualification = _string(forgejo_table, "qualification", "forgejo")
+        if qualification not in QUALIFICATIONS:
+            _fail("forgejo.qualification", "must be one of: " + ", ".join(QUALIFICATIONS))
+        repository = _string(forgejo_table, "repository", "forgejo", pattern=_REPOSITORY, pattern_name="owner/name")
+        token_env, token_file = _token_source(forgejo_table, "forgejo", config_path)
+        forgejo = ForgejoConfig(
+            base_url=_https_url(forgejo_table, "forgejo"),
+            repository=repository,
+            token_env=token_env,
+            token_file=token_file,
+            contract=contract,
+            qualification=qualification,
+            timeout_seconds=_integer(forgejo_table, "timeout_seconds", "forgejo", minimum=1, maximum=60, required=False) or 10,
+            max_response_bytes=_integer(
+                forgejo_table, "max_response_bytes", "forgejo", minimum=1024, maximum=64_000_000, required=False
+            )
+            or 2_000_000,
+        )
 
     worker_table = _table(raw.get("worker", {}), "worker", ("labels",))
     worker = WorkerConfig(labels=_labels(worker_table, "worker"))
 
-    if len(forgejo.base_url) + len(",".join(worker.labels)) > MAX_BOOTSTRAP_VALUE_BYTES:
+    if forgejo is not None and len(forgejo.base_url) + len(",".join(worker.labels)) > MAX_BOOTSTRAP_VALUE_BYTES:
         _fail(
             "worker.labels",
             f"joined with commas, plus forgejo.base_url, must be at most {MAX_BOOTSTRAP_VALUE_BYTES} bytes, "
@@ -668,6 +700,7 @@ def load(path):
         deployment=deployment,
         path=config_path,
         forgejo=forgejo,
+        github=github,
         worker=worker,
         controller=controller,
         aws=aws,

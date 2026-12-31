@@ -4,7 +4,7 @@
 
 ## 2. Later, after the credential decision
 
-- [ ] 2.1 Configuration and controller integration
+- [x] 2.1 Configuration and `plan`; `apply` refuses
 - [ ] 2.2 Worker bootstrap and image
 - [ ] 2.3 Registration cleanup
 - [ ] 2.4 One qualified canary job

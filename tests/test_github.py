@@ -1,10 +1,16 @@
 import contextlib
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from ci_burst.errors import ObservationRefusal
-from ci_burst.github import API, MAX_RUNS, GitHubObserver, main
+from support import Clock, FakeAws, quote, write_config
+
+from ci_burst.config import load
+from ci_burst.controller import Controller
+from ci_burst.errors import ConfigRefusal, ObservationRefusal
+from ci_burst.github import API, MAX_RUNS, ConfiguredGitHubObserver, GitHubObserver, main
 
 LABELS = ["self-hosted", "Linux", "burst"]
 
@@ -82,6 +88,40 @@ class GitHubObserverTests(unittest.TestCase):
                         environ={"GITHUB_TOKEN": "bad token"}, transport=FakeTransport())
         self.assertEqual(code, 2)
         self.assertNotIn("bad token", out.getvalue() + err.getvalue())
+
+
+class GitHubControllerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(write_config(directory.name))
+        text = path.read_text()
+        start = text.index("[forgejo]")
+        end = text.index("\n[", start + 1)
+        path.write_text(text[:start] + '[github]\nrepository = "example/repo"\ntoken_env = "GH"\n' + text[end:])
+        self.path = path
+        self.config = load(path)
+
+    def test_plan_counts_github_demand_and_launches_nothing(self):
+        labels = list(self.config.worker.labels)
+        transport = FakeTransport(queued=[1], jobs={1: [job(10, labels=labels)]})
+        observer = ConfiguredGitHubObserver(self.config, transport, {"GH": "synthetic_token"})
+        clock = Clock()
+        aws = FakeAws(spot_quote=quote(clock=clock))
+        result = Controller(self.config, observer=observer, aws=aws, clock=clock).plan()
+        self.assertEqual(result["observation"]["demand_attempts"], ["10-1"])
+        self.assertEqual(result["decision"], "would_launch", result)
+        self.assertEqual(aws.run_count, 0)
+
+    def test_apply_refuses(self):
+        with self.assertRaises(ConfigRefusal) as caught:
+            Controller(self.config, aws=FakeAws()).apply()
+        self.assertEqual(caught.exception.reason, "GITHUB_APPLY_UNSUPPORTED")
+
+    def test_both_forges_are_refused(self):
+        self.path.write_text(self.path.read_text() + "\n[forgejo]\n")
+        with self.assertRaises(ConfigRefusal):
+            load(self.path)
 
 
 if __name__ == "__main__":

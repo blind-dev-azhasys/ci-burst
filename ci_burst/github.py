@@ -1,7 +1,7 @@
 """Read-only observation of the queued jobs of one GitHub repository.
 
-Experimental: the controller does not use it. ``python -m ci_burst.github`` prints
-what one read found. It sends GET requests only, and an unreadable, unexpected or
+Experimental: ``plan`` uses it for a ``[github]`` configuration, and
+``python -m ci_burst.github`` prints what one read found. It sends GET requests only, and an unreadable, unexpected or
 incomplete answer refuses, never counts as an empty queue.
 """
 
@@ -12,7 +12,7 @@ import re
 import sys
 
 from .errors import ObservationRefusal, Refusal
-from .forgejo import Attempt, Observation, UrllibTransport, _decode_json
+from .forgejo import Attempt, Observation, UrllibTransport, _configured_token, _decode_json
 
 CONTRACT = "github-2022-11-28-actions-jobs"
 API = "https://api.github.com"
@@ -101,6 +101,24 @@ class GitHubObserver:
             duplicates=0,
             running=running,
         )
+
+
+class ConfiguredGitHubObserver:
+    """The controller's observer for ``[github]``: it reads the token at each observation."""
+
+    def __init__(self, config, transport=None, environ=None):
+        self._config = config
+        self._transport = transport
+        self._environ = os.environ if environ is None else environ
+
+    def observe(self):
+        github = self._config.github
+        try:
+            token = _configured_token(github.token_env, github.token_file, self._environ)
+        except ObservationRefusal as refusal:
+            raise ObservationRefusal(refusal.reason.replace("FORGEJO_", "GITHUB_"), refusal.detail) from None
+        transport = self._transport or UrllibTransport(github.timeout_seconds, github.max_response_bytes)
+        return GitHubObserver(github.repository, self._config.worker.labels, token, transport).observe()
 
 
 def _job(job):

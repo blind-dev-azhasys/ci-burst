@@ -90,6 +90,7 @@ REASONS = {
     "FORGEJO_CONTRACT_UNQUALIFIED": ("The queue contract is not qualified on a live server.", "Qualify it, see Qualifying live support in docs/contracts.md."),
     "FORGEJO_TOKEN_MISSING": ("The configured token variable or token file is missing or empty.", "Set the source that the detail names."),
     "FORGEJO_TOKEN_INVALID": ("The token holds characters that a header cannot carry, or its token file is unsafe.", "Replace the token or fix the file named by the detail."),
+    "GITHUB_APPLY_UNSUPPORTED": ("No GitHub worker exists yet, so apply launches nothing.", "Use plan to read the GitHub queue, or configure [forgejo]."),
     "FORGEJO_UNAVAILABLE": ("Forgejo could not be reached.", "Check forgejo.base_url, the network and TLS."),
     "FORGEJO_UNEXPECTED_STATUS": ("Forgejo answered with an error status.", "401 or 403: check the token's owner scope. 404: check forgejo.repository."),
     "FORGEJO_REDIRECT_REFUSED": ("Forgejo redirected, which is never followed.", "Set forgejo.base_url to the final address."),

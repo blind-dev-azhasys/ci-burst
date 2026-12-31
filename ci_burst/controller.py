@@ -48,6 +48,7 @@ from .credit import evidence as credit_evidence
 from .errors import ConfigRefusal, DeadlineRefusal, PASS_DEADLINE_EXCEEDED, ProviderRefusal, Refusal, StateRefusal
 from .export import _read_event_file, _refuse_constant, _refuse_repeated_member, _write_atomic, default_record_path
 from .forgejo import ForgejoObserver
+from .github import ConfiguredGitHubObserver
 from .launch_evidence import read_launch_evidence
 from .ledger import Ledger, current_window
 from .money import format_money
@@ -223,7 +224,8 @@ class Controller:
     def __init__(self, config, *, observer=None, aws=None, ledger=None, clock=time.time):
         self.config = config
         self.clock = clock
-        self.observer = observer or ForgejoObserver(config)
+        observer_type = ForgejoObserver if config.github is None else ConfiguredGitHubObserver
+        self.observer = observer or observer_type(config)
         self.aws = aws or Aws(config, clock=clock)
         self.ledger = ledger or Ledger(config.state.database, clock=clock)
         self.cost = CostModel.from_config(config)

@@ -6,7 +6,7 @@ in-progress runs, then the jobs of each run.
 ## Goals / Non-Goals
 
 Goal: learn the demand that a worker would cover, without a launch. Non-goal: launch, registration,
-cleanup, or a general forge interface (issue #407 owns that seam).
+cleanup (`apply` refuses a `[github]` file), or a general forge interface (issue #407 owns that seam).
 
 ## Decisions
 
