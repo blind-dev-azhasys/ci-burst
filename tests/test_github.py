@@ -10,6 +10,7 @@ from support import Clock, FakeAws, quote, write_config
 from ci_burst.config import load
 from ci_burst.controller import Controller
 from ci_burst.errors import ConfigRefusal, ObservationRefusal
+from ci_burst.export import _config_snapshot
 from ci_burst.github import API, MAX_RUNS, ConfiguredGitHubObserver, GitHubObserver, main
 
 LABELS = ["self-hosted", "Linux", "burst"]
@@ -112,6 +113,10 @@ class GitHubControllerTests(unittest.TestCase):
         self.assertEqual(result["observation"]["demand_attempts"], ["10-1"])
         self.assertEqual(result["decision"], "would_launch", result)
         self.assertEqual(aws.run_count, 0)
+
+    def test_the_configuration_history_accepts_a_github_file(self):
+        snapshot = _config_snapshot(self.config)
+        self.assertEqual(len(snapshot["other_settings_sha256"]), 64)
 
     def test_apply_refuses(self):
         with self.assertRaises(ConfigRefusal) as caught:

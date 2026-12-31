@@ -1430,8 +1430,12 @@ def _config_snapshot(config):
     version = rest["aws"].pop("launch_template_version")
     if rest["aws"]["router_instance_id"] is None:
         del rest["aws"]["router_instance_id"]
-    if rest["forgejo"]["token_file"] is None:
-        del rest["forgejo"]["token_file"]
+    # A Forgejo file keeps the digest of earlier releases, and a GitHub file has no forgejo table.
+    for forge in ("forgejo", "github"):
+        if rest[forge] is None:
+            del rest[forge]
+        elif rest[forge]["token_file"] is None:
+            del rest[forge]["token_file"]
     if rest["registration_cleanup"] is not None and rest["registration_cleanup"]["token_file"] is None:
         del rest["registration_cleanup"]["token_file"]
     for zone in rest["aws"]["zones"]:
