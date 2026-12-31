@@ -26,6 +26,28 @@ A GitHub registration token expires after one hour, so one stored value does not
 
 Proposed: the first option. It needs the maintainer's decision before any launch code.
 
+## Worker script
+
+`bootstrap-github.sh` assumes the first option. It is a separate file, because another deployment pins
+`bootstrap.sh`. It keeps the metadata block, the ptrace limit, the lifetime timer, the claim window,
+the Spot notice and the console markers.
+
+- The claim is the `Running job:` line of the runner output. No job code runs before it.
+- `run.sh --jitconfig` puts the config in the process arguments and in files of the runner account.
+  Job code can read both. The config is good for one runner.
+- The `one-job` marker reports the runner process. It never reports the job result.
+
+Not built. The script cannot run a job until each of these exists:
+
+- the controller code that creates the just-in-time config and stores it for one instance;
+- the IAM permissions: the controller writes the parameter and the worker reads only its own. A config
+  can be longer than 4096 characters, which needs an advanced parameter;
+- an image with `actions/runner` in `/var/lib/actions-runner`, owned by the `runner` account;
+- cleanup of the parameter and of runners that never took a job.
+
+Not verified: the script with a real runner, a real instance or a real `/proc`. The claim line, the
+exit statuses and the effect of TERM on the listener come from no pinned runner version.
+
 ## Risks / Trade-offs
 
 Rate limits: one pass a minute at the upper bound is about 3100 requests an hour.

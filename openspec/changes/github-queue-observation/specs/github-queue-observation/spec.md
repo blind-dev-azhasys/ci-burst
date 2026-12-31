@@ -1,5 +1,14 @@
 ## ADDED Requirements
 
+### Requirement: A GitHub worker runs at most one job
+
+The GitHub worker script SHALL run one just-in-time runner and SHALL then shut the worker down. It SHALL
+end a runner that reports no job inside the claim window.
+
+#### Scenario: No job arrives
+- **WHEN** the runner reports no job inside the claim window
+- **THEN** the worker ends the runner and shuts down
+
 ### Requirement: Queued GitHub jobs are counted without a change
 
 The reader SHALL send only GET requests and SHALL count a job as demand only when it is queued and the
