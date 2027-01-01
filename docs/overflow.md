@@ -12,8 +12,9 @@ Forgejo queue --> ci-burst overflow apply --> workflow_dispatch on the mirror
 
 Status: experimental. The worker passes its self-test on GitHub-hosted x64, arm64 and 4-core larger runners
 against Forgejo 17.0.3. Two dependency-install and typecheck jobs of a real project passed through the worker in a
-local rehearsal. A GitHub-hosted runner has reached a private forge through a relay. No job of a real project has
-run on GitHub. It needs a Forgejo with job handles (15 or later).
+local rehearsal. One typecheck job of a real project then ran on a GitHub-hosted runner, dispatched by the
+controller, reached its private forge through a relay and was recorded as a success. A permanent deployment has not
+run yet. It needs a Forgejo with job handles (15 or later).
 
 ## Before you adopt it
 
