@@ -438,7 +438,7 @@ def _configured_token(token_env, token_file, environ):
 
 
 class ForgejoRegistrations:
-    """Re-read and delete one runner registration by id; the only writer to Forgejo.
+    """Re-read, delete and (for the overflow) register one runner registration; the only writer to Forgejo.
 
     Separate from ``ForgejoObserver`` on purpose: it takes its own configured
     token source, so the queue token never reaches a delete. Only the variable
@@ -478,6 +478,18 @@ class ForgejoRegistrations:
                 return None
             raise
         return _registration(_decode_json(body, "FORGEJO_RUNNERS_INVALID_JSON"), runner_id)
+
+    def register(self, name):
+        """Register one ephemeral runner, which can take one job; return ``(uuid, token)``."""
+        body = self._transport.post(
+            f"{self._base_url}/api/v1/repos/{self._owner}/{self._repository}/actions/runners",
+            {**self._headers(), "Content-Type": "application/json"},
+            json.dumps({"name": name, "ephemeral": True}).encode(),
+        )
+        payload = _decode_json(body, "FORGEJO_RUNNERS_INVALID_JSON")
+        if not isinstance(payload, dict) or not all(isinstance(payload.get(key), str) for key in ("uuid", "token")):
+            raise ObservationRefusal("FORGEJO_RUNNERS_UNEXPECTED_SHAPE", "registration")
+        return payload["uuid"], payload["token"]
 
     def delete(self, runner_id):
         """Return ``True`` when the server deleted the registration, ``False`` on a 404: it was already gone."""

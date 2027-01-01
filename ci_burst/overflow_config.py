@@ -44,6 +44,9 @@ class ForgeConfig:
     #: The token that deletes the registrations of workers that never got their job; ``None``: no prune.
     cleanup_token_env: str | None
     cleanup_token_file: Path | None
+    #: The key that seals one-job runner credentials for the worker; ``None``: the mirror holds a registration token.
+    handover_key_env: str | None = None
+    handover_key_file: Path | None = None
     timeout_seconds: int = 10
     max_response_bytes: int = 8_000_000
 
@@ -155,7 +158,7 @@ def _forge(value, config_path):
         value,
         "forgejo",
         ("base_url", "repository", "token_env", "token_file", "cleanup_token_env", "cleanup_token_file",
-         "timeout_seconds", "max_response_bytes"),
+         "timeout_seconds", "max_response_bytes", "handover_key_env", "handover_key_file"),
     )
     token_env, token_file = _token_source(table, "forgejo", config_path)
     cleanup = {key.removeprefix("cleanup_"): value for key, value in table.items() if key.startswith("cleanup_")}
@@ -166,6 +169,13 @@ def _forge(value, config_path):
             cleanup_file is not None and token_file is not None and _same_token_file(cleanup_file, token_file)
         ):
             _fail("forgejo.cleanup_token", "must differ from the queue token")
+    handover = {f"token_{key.rsplit('_', 1)[1]}": value for key, value in table.items()
+                if key.startswith("handover_key_")}
+    handover_env, handover_file = (None, None)
+    if handover:
+        handover_env, handover_file = _token_source(handover, "forgejo.handover_key", config_path)
+        if not cleanup:
+            _fail("forgejo.handover_key", "needs cleanup_token_env or cleanup_token_file, which registers runners")
     return ForgeConfig(
         base_url=_https_url(table, "forgejo"),
         repository=_string(table, "repository", "forgejo", pattern=_REPOSITORY, pattern_name="owner/name"),
@@ -173,6 +183,8 @@ def _forge(value, config_path):
         token_file=token_file,
         cleanup_token_env=cleanup_env,
         cleanup_token_file=cleanup_file,
+        handover_key_env=handover_env,
+        handover_key_file=handover_file,
         timeout_seconds=_integer(table, "timeout_seconds", "forgejo", minimum=1, maximum=60, required=False) or 10,
         max_response_bytes=_integer(
             table, "max_response_bytes", "forgejo", minimum=1024, maximum=64_000_000, required=False

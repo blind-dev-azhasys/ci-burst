@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -459,6 +461,46 @@ class OverflowTest(unittest.TestCase):
         self.actions.private_refusal = ObservationRefusal("GITHUB_UNAVAILABLE")
         self.actions.fail_runs = ObservationRefusal("GITHUB_UNAVAILABLE")
         self.assertEqual(self.overflow().apply()["decision"], "idle")
+
+    def sealed(self, registrar):
+        text = CONFIG.format(max_running=4, wait=0, minutes=10_000).replace(
+            'cleanup_token_env = "CLEANUP_TOKEN"',
+            'cleanup_token_env = "CLEANUP_TOKEN"\nhandover_key_env = "HANDOVER_KEY"',
+        )
+        return Overflow(config(self.directory, text=text), observer=self.queue, github=self.actions,
+                        registrar=registrar, clock=lambda: self.now, environ={"HANDOVER_KEY": "k" * 64})
+
+    def test_with_a_handover_key_only_a_sealed_one_job_credential_leaves(self):
+        names = []
+
+        class Registrar:
+            def register(self, name):
+                names.append(name)
+                return "0" * 36, "t" * 40
+
+        self.queue.jobs = [job(1)]
+        overflow = self.sealed(Registrar())
+        overflow.apply()
+        (inputs,) = self.actions.started
+        self.assertNotIn("t" * 40, json.dumps(inputs))
+        opened = subprocess.run(
+            ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000", "-md", "sha256", "-a", "-A",
+             "-pass", "env:K"],
+            input=inputs["credential"].encode(), env={**os.environ, "K": "k" * 64}, capture_output=True, check=True,
+        ).stdout.decode()
+        self.assertEqual(opened, "0" * 36 + " " + "t" * 40)
+        self.assertEqual(names, [f"ovf-{inputs['key']}"])
+
+    def test_nothing_is_dispatched_when_the_forge_refuses_the_registration(self):
+        class Registrar:
+            def register(self, name):
+                raise ObservationRefusal("FORGEJO_UNEXPECTED_STATUS", "HTTP 403")
+
+        self.queue.jobs = [job(1), job(2)]
+        result = self.sealed(Registrar()).apply()
+        self.assertEqual((result["decision"], self.actions.started), ("launch_failed", []))
+        self.assertEqual(result["held"], {"paused_after_forge_refusal": 1})
+        self.assertEqual(result["budget"]["used_and_reserved_minutes"], 0)
 
     def test_one_pass_at_a_time(self):
         overflow = self.overflow()

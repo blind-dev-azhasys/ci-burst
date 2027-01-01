@@ -51,6 +51,15 @@ A job that reads the address of an in-network cache from its environment can be 
      name. The URL and the TLS check stay the same; job containers follow the same route;
    - secret `CI_BURST_REGISTRATION_TOKEN`: a **repository-scoped** runner registration token. Never an instance or
      organization token.
+### Keep the registration token off GitHub (recommended)
+
+With `forgejo.handover_key_env` or `handover_key_file`, the controller registers each ephemeral runner itself and
+dispatches only that runner's credential, encrypted with the key. The mirror then needs the secret
+`CI_BURST_HANDOVER_KEY` (the same value, at least 32 random bytes, for example `openssl rand -hex 32`) and **no**
+`CI_BURST_REGISTRATION_TOKEN`. A stolen key opens one-job credentials; it cannot register runners. In exchange,
+`apply` holds the write token (`cleanup_token_env`), which needs repository administration. The controller needs
+`openssl`.
+
 3. **Prove the worker first**: add `ci-burst-overflow-selftest.yml` to a disposable repository and dispatch it. It
    starts a throwaway Forgejo on the runner and needs no secret.
 4. **On the controller**, copy `deploy/overflow/overflow.example.toml`, then run:
@@ -121,6 +130,8 @@ Disabling the workflow on the mirror also stops all new workers.
   elsewhere.
 - The controller's GitHub token needs only Actions read and write on the mirror. The queue token and the prune
   token must differ.
+- The two notes on the registration token above apply only without a handover key. With one, a `host` job can
+  read the key, and with it could open the credential of another waiting run: keep `host` pools for trusted authors.
 
 ## Limits
 

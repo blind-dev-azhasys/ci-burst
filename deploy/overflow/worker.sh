@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The overflow worker on a disposable Linux runner: `prepare`, then `register`, then `run`.
-# Only `register` sees the registration token. The job runs in `run`.
+# Only `register` sees a secret of the mirror: the key to a one-job credential (CIB_CREDENTIAL), or else the
+# registration token. The job runs in `run`.
 set -euo pipefail
 
 RUNNER_VERSION=13.3.0
@@ -111,11 +112,26 @@ host:
 CONFIG
 }
 
+# The controller registered this one-job runner itself, so no registration token is on this machine.
+open_credential() {
+  [ -n "${CIB_HANDOVER_KEY:-}" ] || fail "set the repository secret CI_BURST_HANDOVER_KEY"
+  local plain
+  plain=$(printf %s "$CIB_CREDENTIAL" | openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -a -A \
+    -pass env:CIB_HANDOVER_KEY 2>/dev/null) || fail "the credential does not open with CI_BURST_HANDOVER_KEY"
+  [[ "$plain" =~ ^([0-9a-f-]{36})\ ([A-Za-z0-9_-]{16,128})$ ]] || fail "unexpected credential"
+  printf %s "${BASH_REMATCH[1]}" >"$WORK/uuid"
+  printf %s "${BASH_REMATCH[2]}" >"$WORK/token"
+}
+
 register() {
   require
-  [ -n "${CIB_REGISTRATION_TOKEN:-}" ] || fail "set the repository secret CI_BURST_REGISTRATION_TOKEN"
   umask 077
   write_config
+  if [ -n "${CIB_CREDENTIAL:-}" ]; then
+    open_credential
+    return
+  fi
+  [ -n "${CIB_REGISTRATION_TOKEN:-}" ] || fail "set the repository secret CI_BURST_REGISTRATION_TOKEN"
   (cd "$WORK" && "$BIN" -c "$WORK/config.yml" register --no-interactive \
     --instance "${CIB_FORGE_URL%/}" --token "$CIB_REGISTRATION_TOKEN" \
     --name "ovf-$CIB_KEY" --labels "$CIB_LABELS" --ephemeral)
@@ -124,8 +140,16 @@ register() {
 run_job() {
   require
   local rc=0 log="$WORK/one-job.log"
-  (cd "$WORK" && "$BIN" -c "$WORK/config.yml" one-job --handle "$CIB_HANDLE") 2>&1 | tee "$log" || rc=$?
-  rm -f "$WORK/.runner"
+  local connect=() label
+  if [ -f "$WORK/uuid" ]; then
+    connect=(--url "${CIB_FORGE_URL%/}" --uuid "$(cat "$WORK/uuid")" --token-url "file://$WORK/token")
+    local IFS=,
+    for label in $CIB_LABELS; do connect+=(--label "$label"); done
+    unset IFS
+  fi
+  (cd "$WORK" && "$BIN" -c "$WORK/config.yml" one-job --handle "$CIB_HANDLE" ${connect[@]+"${connect[@]}"}) 2>&1 \
+    | tee "$log" || rc=$?
+  rm -f "$WORK/.runner" "$WORK/uuid" "$WORK/token"
   # Another runner took the job first: nothing is wrong, and nothing was run here.
   if [ "$rc" = 2 ] && grep -q '^Error: no task received' "$log"; then
     echo "ci-burst: the job was no longer waiting"

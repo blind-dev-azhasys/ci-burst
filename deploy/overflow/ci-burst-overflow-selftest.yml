@@ -12,6 +12,10 @@ jobs:
     if: ${{ github.server_url == 'https://github.com' }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [credential, registration]
     env:
       CIB_KEY: selftest
       CIB_LABELS: overflow:docker://docker.io/library/node:24-trixie
@@ -70,9 +74,22 @@ jobs:
             sleep 1
           done
           [ -n "$handle" ]
-          registration=$(api repos/selftest/app/actions/runners/registration-token | jq -r .token)
-          echo "::add-mask::$registration"
+          registration="" credential="" key=""
+          if [ "${{ matrix.mode }}" = credential ]; then
+            # As the controller does: register one ephemeral runner and seal its credential.
+            key=$(openssl rand -hex 32)
+            echo "::add-mask::$key"
+            runner=$(api repos/selftest/app/actions/runners -d '{"name":"ovf-selftest","ephemeral":true}')
+            echo "::add-mask::$(jq -r .token <<<"$runner")"
+            credential=$(jq -j '.uuid + " " + .token' <<<"$runner" |
+              CIB_SEAL_KEY="$key" openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -a -A -pass env:CIB_SEAL_KEY)
+          else
+            registration=$(api repos/selftest/app/actions/runners/registration-token | jq -r .token)
+            echo "::add-mask::$registration"
+          fi
           {
+            echo "SELFTEST_CREDENTIAL=$credential"
+            echo "SELFTEST_KEY=$key"
             echo "CIB_HANDLE=$handle"
             echo "SELFTEST_TOKEN=$token"
             echo "SELFTEST_REGISTRATION=$registration"
@@ -80,7 +97,9 @@ jobs:
       - name: Install the runner and reach the forge
         run: bash .github/ci-burst/worker.sh prepare
       - name: Register one ephemeral runner
-        run: CIB_REGISTRATION_TOKEN="$SELFTEST_REGISTRATION" bash .github/ci-burst/worker.sh register
+        run: |
+          CIB_CREDENTIAL="$SELFTEST_CREDENTIAL" CIB_HANDOVER_KEY="$SELFTEST_KEY" \
+            CIB_REGISTRATION_TOKEN="$SELFTEST_REGISTRATION" bash .github/ci-burst/worker.sh register
       - name: Run the job
         run: bash .github/ci-burst/worker.sh run
       - name: The forge recorded success

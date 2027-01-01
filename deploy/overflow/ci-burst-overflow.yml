@@ -10,6 +10,7 @@ on:
       handle: {type: string, required: true, description: Forgejo job attempt handle}
       labels: {type: string, required: true, description: Forgejo runner labels}
       runs_on: {type: string, required: true, description: GitHub runner label}
+      credential: {type: string, required: false, default: "", description: sealed one-job runner credential}
       job_env: {type: string, required: false, default: "{}", description: environment of the job as JSON}
       job_timeout_minutes: {type: string, required: true, description: limit of the Forgejo job}
       workflow_timeout_minutes: {type: string, required: true, description: limit of this run}
@@ -38,6 +39,8 @@ jobs:
         run: bash .github/ci-burst/worker.sh prepare
       - name: Register one ephemeral runner
         env:
+          CIB_CREDENTIAL: ${{ inputs.credential }}
+          CIB_HANDOVER_KEY: ${{ secrets.CI_BURST_HANDOVER_KEY }}
           CIB_REGISTRATION_TOKEN: ${{ secrets.CI_BURST_REGISTRATION_TOKEN }}
         run: bash .github/ci-burst/worker.sh register
       - name: Run the job

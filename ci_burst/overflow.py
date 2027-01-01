@@ -16,6 +16,7 @@ import fcntl
 import json
 import os
 import sqlite3
+import subprocess
 import time
 import uuid
 from contextlib import contextmanager
@@ -23,7 +24,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from .errors import ObservationRefusal, Refusal, StateRefusal
-from .forgejo import ForgejoObserver, ForgejoRegistrations
+from .forgejo import ForgejoObserver, ForgejoRegistrations, _configured_token
 from .overflow_github import GitHubActions
 
 #: The run name that the workflow gives itself, so that a run can be matched to its ledger row.
@@ -130,6 +131,20 @@ class Ledger:
         )
 
 
+def seal(plaintext, passphrase):
+    """Encrypt for ``openssl enc -d`` on the worker: dispatch inputs are readable by everyone who reads the mirror."""
+    try:
+        done = subprocess.run(
+            ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000", "-md", "sha256", "-a", "-A",
+             "-pass", "env:CIB_SEAL_KEY"],
+            input=plaintext.encode(), env={**os.environ, "CIB_SEAL_KEY": passphrase},
+            capture_output=True, check=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise StateRefusal("SEAL_FAILED", type(error).__name__) from None
+    return done.stdout.decode().strip()
+
+
 def month_of(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m")
 
@@ -147,9 +162,10 @@ def _single_writer(database):
 
 
 class Overflow:
-    """``observer``, ``github``, ``clock`` and ``new_key`` are test seams."""
+    """``observer``, ``github``, ``registrar``, ``clock`` and ``new_key`` are test seams."""
 
-    def __init__(self, config, *, observer=None, github=None, clock=time.time, new_key=None, environ=None):
+    def __init__(self, config, *, observer=None, github=None, registrar=None, clock=time.time, new_key=None,
+                 environ=None):
         self.config = config
         self.clock = clock
         self.environ = os.environ if environ is None else environ
@@ -159,6 +175,7 @@ class Overflow:
         self.github = github or GitHubActions(config.github, environ=self.environ)
         self.new_key = new_key or (lambda: uuid.uuid4().hex[:20])
         self.ledger = Ledger(config.database)
+        self.registrar = registrar
 
     # -- commands -------------------------------------------------------
     def plan(self):
@@ -202,7 +219,7 @@ class Overflow:
             "# TYPE ci_burst_overflow_paused gauge",
             *(
                 f'ci_burst_overflow_paused{{{label},brake="{name}"}} {int(self.ledger.brake(name)[1] > now)}'
-                for name in ("github", *(f"pool:{pool.name}" for pool in self.config.pools))
+                for name in ("github", "forge", *(f"pool:{pool.name}" for pool in self.config.pools))
             ),
             *(
                 []
@@ -253,15 +270,11 @@ class Overflow:
         forge = self.config.forgejo
         if forge.cleanup_token_env is None and forge.cleanup_token_file is None:
             return {"decision": "disabled"}
-        client = client or ForgejoRegistrations(
-            forge.base_url, forge.repository, forge.cleanup_token_env, environ=self.environ,
-            timeout_seconds=forge.timeout_seconds, max_response_bytes=forge.max_response_bytes,
-            token_file=forge.cleanup_token_file,
-        )
+        client = client or self._registrations()
         report = {"decision": "planned", "would_delete": [], "deleted": [], "failed": []}
         with _single_writer(self.config.database):
             ended = {RUNNER_PREFIX + row["key"]: row["key"] for row in
-                     self.ledger.rows("state IN ('done', 'lost') AND pruned = 0")}
+                     self.ledger.rows("state IN ('done', 'lost', 'void', 'rejected') AND pruned = 0")}
             listed = self.observer.registrations()
             for registration in listed:
                 key = ended.get(registration.name)
@@ -280,6 +293,25 @@ class Overflow:
         if apply:
             report["decision"] = "prune_failed" if report["failed"] else "pruned"
         return report
+
+    def _registrations(self):
+        forge = self.config.forgejo
+        return self.registrar or ForgejoRegistrations(
+            forge.base_url, forge.repository, forge.cleanup_token_env, environ=self.environ,
+            timeout_seconds=forge.timeout_seconds, max_response_bytes=forge.max_response_bytes,
+            token_file=forge.cleanup_token_file,
+        )
+
+    def _credential(self, key):
+        """A sealed one-job runner credential, or ``None`` when the mirror registers with its own token."""
+        forge = self.config.forgejo
+        if forge.handover_key_env is None and forge.handover_key_file is None:
+            return None
+        passphrase = _configured_token(forge.handover_key_env, forge.handover_key_file, self.environ)
+        if len(passphrase) < 32:
+            raise StateRefusal("HANDOVER_KEY_TOO_SHORT", "use 32 random bytes or more")
+        uuid_, token = self._registrations().register(RUNNER_PREFIX + key)
+        return seal(f"{uuid_} {token}", passphrase)
 
     # -- one pass -------------------------------------------------------
     def _pass(self, *, mutate):
@@ -468,6 +500,9 @@ class Overflow:
             if workers >= limits.max_dispatches_per_job or dispatches >= 3 * limits.max_dispatches_per_job:
                 hold("dispatch_limit_reached")
                 continue
+            if self.ledger.brake("forge")[1] > now:
+                hold("paused_after_forge_refusal")
+                continue
             if self.ledger.brake("github")[1] > now:
                 hold("paused_after_github_refusal")
                 continue
@@ -505,6 +540,14 @@ class Overflow:
         key = self.new_key()
         self.ledger.add(key, handle, pool.name, now, reservation)
         try:
+            credential = self._credential(key)
+        except Refusal as refusal:
+            self.ledger.update(key, state="rejected")  # nothing was dispatched
+            result["refusals"].append({"key": key, **refusal.as_dict()})
+            self._pause(now, "forge", at_least=60)
+            return
+        self.ledger.release_brake("forge")
+        try:
             self.github.dispatch({
                 "key": key,
                 "handle": handle,
@@ -513,6 +556,7 @@ class Overflow:
                 "job_env": json.dumps(dict(pool.env)),
                 "job_timeout_minutes": str(pool.job_timeout_minutes),
                 "workflow_timeout_minutes": str(pool.workflow_timeout_minutes),
+                **({} if credential is None else {"credential": credential}),
             })
         except Refusal as refusal:
             if not refusal.uncertain:
