@@ -55,3 +55,11 @@ can read the registration token.
 #### Scenario: A host pool without the statement
 - **WHEN** a pool has `image = "host"` and no `expose_registration_token = true`
 - **THEN** the configuration is refused
+
+### Requirement: One-job credential hand-over
+With a handover key configured, the controller SHALL register one ephemeral runner for each dispatch and SHALL send
+only its encrypted credential. It SHALL NOT dispatch when the registration fails.
+
+#### Scenario: A mirror without a registration token
+- **WHEN** a handover key is configured
+- **THEN** the dispatch holds no readable credential and the mirror needs no registration token
