@@ -1,0 +1,117 @@
+# Proves the overflow worker on a GitHub-hosted runner before it gets access to a real forge: a throwaway
+# Forgejo runs on the runner, reached through the same address mapping as a relay, and worker.sh takes one job.
+name: ci-burst overflow self-test
+on:
+  workflow_dispatch:
+    inputs:
+      runs_on: {type: string, required: false, default: ubuntu-latest, description: GitHub runner label}
+permissions:
+  contents: read
+jobs:
+  selftest:
+    if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [credential, registration]
+    env:
+      CIB_KEY: selftest
+      CIB_LABELS: overflow:docker://docker.io/library/node:24-trixie
+      CIB_JOB_TIMEOUT_MINUTES: "5"
+      CIB_JOB_ENV: '{"CIB_PROBE": "from-the-pool"}'
+      CIB_FORGE_URL: http://forge.ci-burst.test:3000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci-burst
+      - name: Start a throwaway forge and queue one job
+        run: |
+          set -euo pipefail
+          bridge=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+          export CIB_FORGE_CONNECT="$bridge:13000"
+          echo "CIB_FORGE_CONNECT=$CIB_FORGE_CONNECT" >>"$GITHUB_ENV"
+          docker run -d --name forge -p "$CIB_FORGE_CONNECT:3000" \
+            -e FORGEJO__security__INSTALL_LOCK=true \
+            -e FORGEJO__server__ROOT_URL="$CIB_FORGE_URL/" \
+            codeberg.org/forgejo/forgejo:17.0.3 >/dev/null
+          base="http://$CIB_FORGE_CONNECT"
+          for _ in $(seq 60); do curl -fs -m 2 "$base/api/healthz" >/dev/null && break; sleep 2; done
+          password=$(openssl rand -hex 16)
+          docker exec -u git forge forgejo admin user create --admin --username selftest \
+            --password "$password" --email selftest@example.test --must-change-password=false >/dev/null
+          token=$(docker exec -u git forge forgejo admin user generate-access-token -u selftest --scopes all --raw)
+          echo "::add-mask::$token"
+          api() { curl -fsS -H "Authorization: token $token" -H 'Content-Type: application/json' "$base/api/v1/$1" "${@:2}"; }
+          api user/repos -d '{"name":"app","auto_init":true,"private":true,"default_branch":"main"}' >/dev/null
+          # The job's lines are single-quoted on purpose: they expand inside the job.
+          # shellcheck disable=SC2016
+          workflow=$(printf '%s\n' \
+            'on: [push]' \
+            'jobs:' \
+            '  probe:' \
+            '    runs-on: overflow' \
+            '    container:' \
+            '      image: docker.io/library/node:24-trixie' \
+            '      options: --privileged --pid=host' \
+            '      volumes: ["/:/hostroot"]' \
+            '    steps:' \
+            '      - uses: actions/checkout@v4' \
+            '      - run: test -f README.md' \
+            '      - run: test ! -e /var/run/docker.sock' \
+            '      - run: test ! -e /hostroot/etc' \
+            '      - run: test "$(cat /proc/1/comm)" = tail' \
+            '      - run: test "$(grep CapEff /proc/self/status | cut -f2)" != 000001ffffffffff' \
+            '      - run: test "$CIB_PROBE" = from-the-pool' | base64 -w0)
+          api repos/selftest/app/contents/.forgejo/workflows/probe.yml \
+            -d "{\"content\":\"$workflow\",\"message\":\"probe\"}" >/dev/null
+          handle=""
+          for _ in $(seq 30); do
+            handle=$(api 'repos/selftest/app/actions/runners/jobs?labels=overflow' | jq -r '.[0].handle // empty')
+            [ -n "$handle" ] && break
+            sleep 1
+          done
+          [ -n "$handle" ]
+          registration="" credential="" key=""
+          if [ "${{ matrix.mode }}" = credential ]; then
+            # As the controller does: register one ephemeral runner and seal its credential.
+            key=$(openssl rand -hex 32)
+            echo "::add-mask::$key"
+            runner=$(api repos/selftest/app/actions/runners -d '{"name":"ovf-selftest","ephemeral":true}')
+            echo "::add-mask::$(jq -r .token <<<"$runner")"
+            credential=$(jq -j '.uuid + " " + .token' <<<"$runner" |
+              CIB_SEAL_KEY="$key" openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -a -A -pass env:CIB_SEAL_KEY)
+          else
+            registration=$(api repos/selftest/app/actions/runners/registration-token | jq -r .token)
+            echo "::add-mask::$registration"
+          fi
+          {
+            echo "SELFTEST_CREDENTIAL=$credential"
+            echo "SELFTEST_KEY=$key"
+            echo "CIB_HANDLE=$handle"
+            echo "SELFTEST_TOKEN=$token"
+            echo "SELFTEST_REGISTRATION=$registration"
+          } >>"$GITHUB_ENV"
+      - name: Install the runner and reach the forge
+        run: bash .github/ci-burst/worker.sh prepare
+      - name: Register one ephemeral runner
+        run: |
+          CIB_CREDENTIAL="$SELFTEST_CREDENTIAL" CIB_HANDOVER_KEY="$SELFTEST_KEY" \
+            CIB_REGISTRATION_TOKEN="$SELFTEST_REGISTRATION" bash .github/ci-burst/worker.sh register
+      - name: Run the job
+        run: bash .github/ci-burst/worker.sh run
+      - name: The forge recorded success
+        run: |
+          set -euo pipefail
+          api() { curl -fsS -H "Authorization: token $SELFTEST_TOKEN" "http://$CIB_FORGE_CONNECT/api/v1/$1"; }
+          status=""
+          for _ in $(seq 30); do
+            run=$(api repos/selftest/app/actions/runs | jq -r '.workflow_runs[0].id')
+            status=$(api "repos/selftest/app/actions/runs/$run/jobs" | jq -r '(.jobs? // .)[0].status')
+            [ "$status" = success ] && break
+            sleep 2
+          done
+          echo "job status: $status"
+          test "$status" = success

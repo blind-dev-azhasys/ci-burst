@@ -21,6 +21,8 @@ from .controller import Controller
 from .errors import Refusal
 from .explain import explain, render
 from .export import Exporter, default_record_path, refuse_outputs
+from .overflow import Overflow
+from .overflow_config import load_overflow
 
 FAILED_DECISIONS = ("launch_failed", "cleanup_failed", "cleanup_degraded", "uncertain", "prune_failed")
 
@@ -88,6 +90,23 @@ def build_parser():
     change.add_argument("--expect", action="append", default=[], metavar="SETTING=VALUE", help="refuse when the file has another value")
     change.add_argument("--allow-raise", action="store_true", help="accept a higher allowance or hourly ceiling")
     change.add_argument("--render", action="store_true", help="print the new file, and the preview on standard error")
+    overflow = commands.add_parser(
+        "overflow", help="run waiting Forgejo jobs on GitHub-hosted runners (docs/overflow.md)", allow_abbrev=False
+    )
+    actions = overflow.add_subparsers(dest="action", required=True)
+    for name, summary in (
+        ("plan", "report what apply would dispatch; never mutates"),
+        ("apply", "reconcile the runs, then dispatch workers"),
+        ("status", "report open runs and the month's minutes; never mutates"),
+        ("stop", "cancel every open run; without --apply, a dry run"),
+        ("prune", "delete registrations of ended workers; without --apply, a dry run"),
+    ):
+        action = actions.add_parser(name, help=summary, allow_abbrev=False)
+        action.add_argument("--config", required=True, help="path to the overflow TOML file")
+        if name in ("apply", "status"):
+            action.add_argument("--metrics-file", help="also replace this Prometheus textfile")
+        if name in ("stop", "prune"):
+            action.add_argument("--apply", action="store_true", help="do it; without it, a dry run")
     return parser
 
 
@@ -96,12 +115,14 @@ def main(argv=None):
     try:
         if arguments.command == "explain":
             return _explain(arguments)
-        config = load(arguments.config)
-        if arguments.command == "report":
+        config = None if arguments.command == "overflow" else load(arguments.config)
+        if arguments.command == "overflow":
+            result = _overflow(arguments)
+        elif arguments.command == "report":
             return _report(config, arguments)
-        if arguments.command == "settings":
+        elif arguments.command == "settings":
             return _settings(config, arguments)
-        if arguments.command == "export":
+        elif arguments.command == "export":
             result = _export(config, arguments)
         elif arguments.command == "prune-registrations":
             result = registration_prune.prune(config, apply=arguments.apply)
@@ -129,6 +150,16 @@ def main(argv=None):
     if result.get("decision") in FAILED_DECISIONS:
         return 1
     return 0
+
+
+def _overflow(arguments):
+    overflow = Overflow(load_overflow(arguments.config))
+    if arguments.action in ("stop", "prune"):
+        return getattr(overflow, arguments.action)(apply=arguments.apply)
+    result = getattr(overflow, arguments.action)()
+    if getattr(arguments, "metrics_file", None):
+        overflow.write_metrics(arguments.metrics_file, result if arguments.action == "apply" else None)
+    return result
 
 
 def _explain(arguments):

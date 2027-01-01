@@ -62,6 +62,8 @@ DEFAULT_REGISTRATION_PARAMETER = "/ci-burst/runner/registration-token"
 #: exactly these bytes with both placeholders replaced: an operator who edits this
 #: file publishes a new template version and bumps ``launch_template_version`` to it.
 BOOTSTRAP = ROOT / "deploy" / "runner" / "bootstrap.sh"
+#: The worker of a ``[github]`` deployment. Its operator edits one line, the lifetime.
+GITHUB_BOOTSTRAP = ROOT / "deploy" / "runner" / "bootstrap-github.sh"
 #: Stands for ``forgejo.base_url`` in that file. When it is not replaced, the shell
 #: ends the bootstrap before it starts the registration.
 FORGE_URL_PLACEHOLDER = b"${FORGEJO_BASE_URL:?}"
@@ -200,6 +202,9 @@ def _template_user_data(data):
 
 def _repository_bootstrap(config):
     try:
+        if config.forgejo is None:
+            lifetime = f"\nLIFETIME_SECONDS={config.aws.max_lifetime_seconds}\n".encode()
+            return GITHUB_BOOTSTRAP.read_bytes().replace(b"\nLIFETIME_SECONDS=3600\n", lifetime)
         source = BOOTSTRAP.read_bytes()
     except OSError:
         return None
@@ -368,7 +373,9 @@ class Prerequisites:
         templates = self._templates(checks)
         self._candidates(checks, templates)
         self._pools(checks, templates)
-        checks.append(self._registration_parameter_check())
+        # A GitHub worker gets its own just-in-time config; there is no shared registration token.
+        if self._config.forgejo is not None:
+            checks.append(self._registration_parameter_check())
         drift = [reason for check in checks if check["status"] == "drift" for reason in check.get("reasons", [])]
         # Drift proven before a later read failed travels in ``drift_reasons``.
         # It is still drift for the top-level result and never an unavailable
@@ -410,7 +417,7 @@ class Prerequisites:
                     "repository",
                     status="unavailable",
                     reasons=["template_bootstrap_source_unreadable"],
-                    detail="deploy/runner/bootstrap.sh",
+                    detail="deploy/runner/bootstrap.sh" if self._config.forgejo else "deploy/runner/bootstrap-github.sh",
                 )
             )
         name = self._config.aws.launch_template_name
